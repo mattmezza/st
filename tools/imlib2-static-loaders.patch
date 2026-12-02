@@ -1,0 +1,85 @@
+--- a/src/lib/loaders.c
++++ b/src/lib/loaders.c
+@@ -3 +2,0 @@
+-#include <dlfcn.h>
+@@ -19,0 +19,2 @@
++
++ImlibLoaderModule *st_builtin_loader(const char *name);
+@@ -180,2 +181 @@
+-/* try dlopen()ing the file if we succeed finish filling out the malloced */
+-/* loader struct and return it */
++/* Look up the statically linked module and initialize its loader. */
+@@ -207,4 +207,3 @@
+-    l->handle = dlopen(file, RTLD_NOW | RTLD_LOCAL);
+-    if (!l->handle)
+-    {
+-        DP("%s: dlerror: %s\n", __func__, dlerror());
++    l->handle = NULL;
++    l->module = m = st_builtin_loader(file);
++    if (!m)
+@@ -212,8 +210,0 @@
+-    }
+-
+-    l->module = m = dlsym(l->handle, "loader");
+-    if (!l->module)
+-    {
+-        DP("%s: dlerror: %s\n", __func__, dlerror());
+-        goto bail;
+-    }
+@@ -224,2 +214,0 @@
+-    {
+-        dlclose(l->handle);
+@@ -227 +215,0 @@
+-    }
+@@ -246 +234 @@
+-/* fre the struct for a loader and close its dlopen'd handle */
++/* Free the loader wrapper. */
+@@ -261,3 +248,0 @@
+-    if (l->handle)
+-        dlclose(l->handle);
+-
+@@ -283,2 +268 @@
+-/* find all the loaders we can find and load them up to see what they can */
+-/* load / save */
++/* Try every compiled-in loader, including for files without an extension. */
+@@ -288,21 +272,9 @@
+-    int             i, num;
+-    char          **list, *dso;
+-
+-    DP("%s\n", __func__);
+-
+-    /* list all the loaders imlib can find */
+-    list = __imlib_ModulesList(__imlib_PathToLoaders(), &num);
+-    /* no loaders? well don't load anything */
+-    if (!list)
+-        return;
+-
+-    /* go through the list of filenames for loader .so's and load them */
+-    /* (or try) and if it succeeds, append to our loader list */
+-    for (i = num - 1; i >= 0; i--)
+-    {
+-        dso = list[i];
+-        if (!__imlib_LookupLoaderByModulePath(dso))
+-            __imlib_ProduceLoader(dso);
+-        free(dso);
+-    }
+-    free(list);
++    unsigned int    i;
++
++    for (i = 0; i < ARRAY_SIZE(loaders_known); i++)
++    {
++        const char     *name = loaders_known[i].dso;
++
++        if (!__imlib_LookupLoaderByModulePath(name))
++            __imlib_ProduceLoader(name);
++    }
+@@ -328 +299,0 @@
+-    char           *dso;
+@@ -346,2 +317 @@
+-        dso = __imlib_ModuleFind(__imlib_PathToLoaders(), kl->dso);
+-        l = __imlib_LookupLoaderByModulePath(dso);
++        l = __imlib_LookupLoaderByModulePath(kl->dso);
+@@ -349,2 +319 @@
+-            l = __imlib_ProduceLoader(dso);
+-        free(dso);
++            l = __imlib_ProduceLoader(kl->dso);

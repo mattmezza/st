@@ -1,0 +1,13 @@
+Relinking st
+
+Use Alpine Linux 3.23 on x86_64 with build-base and the GCC version in
+gcc-version. The library sources and license notices are in sources/.
+Alpine library directories include the recipe and patches used to build them.
+The st license is in LICENSE.
+
+Replace the desired archives in libraries/ with your own builds and run:
+
+    cc -static -o st objects/*.o -Wl,--start-group libraries/*.a -Wl,--end-group
+
+The GitHub release includes the full st source and build scripts as the
+source archive for the release tag.

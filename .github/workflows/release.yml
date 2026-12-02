@@ -1,0 +1,62 @@
+name: Release st
+
+on:
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.event.release.tag_name }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    env:
+      TAG: ${{ github.event.release.tag_name }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Build and verify the static Linux x86_64 package
+        run: |
+          [[ "$TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
+          mkdir dist
+          docker run --rm -v "$PWD:/src:ro" -v "$PWD/dist:/out" \
+            alpine:3.23 sh /src/tools/build-release.sh "$TAG" /out
+      - name: Test the release on X11
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y xvfb xauth ncurses-bin fonts-dejavu-core
+          sh tools/test-release.sh dist/st-linux-x86_64.tar.gz
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: st-linux-x86_64
+          path: dist/*
+          if-no-files-found: error
+          compression-level: 0
+
+  upload:
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    env:
+      GH_REPO: ${{ github.repository }}
+      TAG: ${{ github.event.release.tag_name }}
+    steps:
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: st-linux-x86_64
+          path: dist
+      - name: Attach the package, checksum, and relink archive
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd dist
+          sha256sum -c st-linux-x86_64.tar.gz.sha256
+          gh release upload "$TAG" --clobber st-linux-x86_64.tar.gz \
+            st-linux-x86_64.tar.gz.sha256 st-linux-x86_64-relink.tar.gz

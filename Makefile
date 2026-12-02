@@ -54,4 +54,8 @@ uninstall:
 	rm -f $(DESTDIR)$(APPPREFIX)/st.desktop
 	rm -f $(DESTDIR)$(MANPREFIX)/man1/st.1
 
-.PHONY: all clean dist install uninstall
+release: export name := $(name)
+release:
+	sh tools/release.sh
+
+.PHONY: all clean dist install uninstall release
