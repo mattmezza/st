@@ -142,14 +142,17 @@ Print the full screen to the
 Print the selection to the
 .I iofile.
 .TP
-.B Ctrl-Shift-Page Up
+.B Alt-=
 Increase font size.
 .TP
-.B Ctrl-Shift-Page Down
+.B Alt--
 Decrease font size.
 .TP
-.B Ctrl-Shift-Home
+.B Alt-0
 Reset to default font size.
+.TP
+.B Shift-Page Up, Shift-Page Down
+Scroll up or down a page in the primary screen history.
 .TP
 .B Ctrl-Shift-y
 Paste from primary selection (middle mouse button).
@@ -161,8 +164,20 @@ Copy the selected text to the clipboard selection.
 Paste from the clipboard selection.
 .SH CUSTOMIZATION
 .B st
-can be customized by creating a custom config.h and (re)compiling the source
-code. This keeps it fast, secure and simple.
+reads
+.I $XDG_CONFIG_HOME/st/config.ini
+or
+.I $HOME/.config/st/config.ini
+if XDG_CONFIG_HOME is unset, empty, or relative.
+The shipped config.ini lists the available settings and defaults.
+Explicit INI settings override Xresources. Command-line options take precedence.
+.PP
+Running windows check for configuration changes automatically.
+If an edit is invalid, st keeps the active settings.
+The initial grid, shell, terminal type, alternate-screen policy, tab stops,
+box-drawing switches, and image cache settings are read when a window starts.
+Send SIGUSR1 to refresh Xresources after running
+.BR xrdb (1).
 .SH AUTHORS
 See the LICENSE file for the authors.
 .SH LICENSE
@@ -172,6 +187,4 @@ See the LICENSE file for the terms of redistribution.
 .BR utmp (1),
 .BR stty (1),
 .BR scroll (1)
-.SH BUGS
-See the TODO file in the distribution.
 

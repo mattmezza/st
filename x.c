@@ -20,12 +20,13 @@
 
 char *argv0;
 #include "arg.h"
+#include "config.h"
 #include "st.h"
 #include "win.h"
 #include "graphics.h"
 #include "hb.h"
 
-/* types used in config.h */
+/* Types used in keymap.h. */
 typedef struct {
 	uint mod;
 	KeySym keysym;
@@ -56,7 +57,7 @@ typedef struct {
 #define XK_NO_MOD     0
 #define XK_SWITCH_MOD (1<<13|1<<14)
 
-/* function definitions used in config.h */
+/* Functions used in keymap.h. */
 static void clipcopy(const Arg *);
 static void clippaste(const Arg *);
 static void numlock(const Arg *);
@@ -74,8 +75,7 @@ static void dumpgrstate(const Arg *);
 static void unloadimages(const Arg *);
 static void toggleimages(const Arg *);
 
-/* config.h for applying patches and the configuration. */
-#include "config.h"
+#include "keymap.h"
 
 /* XEMBED messages */
 #define XEMBED_FOCUS_IN  4
@@ -153,11 +153,16 @@ typedef struct {
 	FcPattern *pattern;
 } Font;
 
+typedef struct {
+	Font font, bfont, ifont, ibfont;
+	int cw, ch;
+	double size;
+} Fonts;
+
 /* Drawing Context */
 typedef struct {
-	Color *col;
-	size_t collen;
-	Font font, bfont, ifont, ibfont;
+	Color col[PALETTE_SIZE];
+	Fonts fonts;
 	GC gc;
 } DC;
 
@@ -174,15 +179,18 @@ static int ximopen(Display *);
 static void ximinstantiate(Display *, XPointer, XPointer);
 static void ximdestroy(XIM, XPointer, XPointer);
 static int xicdestroy(XIC, XPointer, XPointer);
-static void xinit(int, int);
+static void xinit(void);
 static void cresize(int, int);
 static void xresize(int, int);
 static void xhints(void);
-static int xloadcolor(int, const char *, Color *);
 static int xloadfont(Font *, FcPattern *);
-static void xloadfonts(const char *, double);
-static void xunloadfont(Font *);
-static void xunloadfonts(void);
+static int xpreparefonts(Fonts *, const Config *, double);
+static void xfreefonts(Fonts *);
+static void xusefonts(Fonts *);
+static int xapplyconfig(const Config *, int);
+static void xpointer(int);
+static void xrdbload(Config *);
+static int xreload(void);
 static void xsetenv(void);
 static void xseturgency(int);
 static int evcol(XEvent *);
@@ -270,7 +278,7 @@ typedef struct {
 static Fontcache *frc = NULL;
 static int frclen = 0;
 static int frccap = 0;
-static char *usedfont = NULL;
+static volatile sig_atomic_t reloadrequested;
 static double usedfontsize = 0;
 static double defaultfontsize = 0;
 
@@ -278,6 +286,8 @@ static char *opt_class = NULL;
 static char **opt_cmd  = NULL;
 static char *opt_embed = NULL;
 static char *opt_font  = NULL;
+static char *opt_geometry;
+static int opt_noalt;
 static char *opt_io    = NULL;
 static char *opt_line  = NULL;
 static char *opt_name  = NULL;
@@ -287,7 +297,6 @@ static uint buttons; /* bit field of pressed buttons */
 static int cursorblinks = 0;
 
 static Cursor cursor;
-static XColor xmousefg, xmousebg;
 
 void
 clipcopy(const Arg *dummy)
@@ -339,8 +348,11 @@ zoom(const Arg *arg)
 void
 zoomabs(const Arg *arg)
 {
-	xunloadfonts();
-	xloadfonts(usedfont, arg->f);
+	Fonts fonts = {0};
+
+	if (arg->f < 1 || !xpreparefonts(&fonts, &config, arg->f))
+		return;
+	xusefonts(&fonts);
 	cresize(0, 0);
 	redraw();
 	xhints();
@@ -590,9 +602,9 @@ bpress(XEvent *e)
 		 * snapping behaviour is exposed.
 		 */
 		clock_gettime(CLOCK_MONOTONIC, &now);
-		if (TIMEDIFF(now, xsel.tclick2) <= tripleclicktimeout) {
+		if (TIMEDIFF(now, xsel.tclick2) <= config.tripleclicktimeout) {
 			snap = SNAP_LINE;
-		} else if (TIMEDIFF(now, xsel.tclick1) <= doubleclicktimeout) {
+		} else if (TIMEDIFF(now, xsel.tclick1) <= config.doubleclicktimeout) {
 			snap = SNAP_WORD;
 		} else {
 			snap = 0;
@@ -765,7 +777,7 @@ xdndurldecode(char *src, char *dest)
 		} else {
 			c = *src++;
 		}
-		if (strchr(xdndescchar, c) != NULL) {
+		if (strchr(config.xdndescchar, c) != NULL) {
 			*dest++ = '\\';
 			i++;
 		}
@@ -923,22 +935,28 @@ void
 cresize(int width, int height)
 {
 	int col, row;
+	static int oldcol, oldrow;
 
 	if (width != 0)
 		win.w = width;
 	if (height != 0)
 		win.h = height;
 
-	col = (win.w - 2 * borderpx) / win.cw;
-	row = (win.h - 2 * borderpx) / win.ch;
+	col = (win.w - 2 * config.borderpx) / win.cw;
+	row = (win.h - 2 * config.borderpx) / win.ch;
 	col = MAX(1, col);
-	row = MAX(1, row);
+	row = MIN(HISTSIZE, MAX(1, row));
 
-	win.hborderpx = (win.w - col * win.cw) * anysize_halign / 100;
-	win.vborderpx = (win.h - row * win.ch) * anysize_valign / 100;
+	win.hborderpx = (win.w - col * win.cw) * config.anysize_halign / 100;
+	win.vborderpx = (win.h - row * win.ch) * config.anysize_valign / 100;
 
-	tresize(col, row);
+	if (col != oldcol || row != oldrow) {
+		tresize(col, row);
+		oldcol = col;
+		oldrow = row;
+	}
 	xresize(col, row);
+	tfulldirt();
 	ttyresize(win.tw, win.th);
 }
 
@@ -969,7 +987,7 @@ xloadcolor(int i, const char *name, Color *ncolor)
 {
 	XRenderColor color = { .alpha = 0xffff };
 
-	if (!name) {
+	if (!name || !*name) {
 		if (BETWEEN(i, 16, 255)) { /* 256 color */
 			if (i < 6*6*6+16) { /* same colors as xterm */
 				color.red   = sixd_to_16bit( ((i-16)/36)%6 );
@@ -981,43 +999,59 @@ xloadcolor(int i, const char *name, Color *ncolor)
 			}
 			return XftColorAllocValue(xw.dpy, xw.vis,
 			                          xw.cmap, &color, ncolor);
-		} else
-			name = colorname[i];
+		}
+		return 0;
 	}
 
 	return XftColorAllocName(xw.dpy, xw.vis, xw.cmap, name, ncolor);
 }
 
+/* Allocate the requested colors before replacing any active entries. */
+static int
+xloadpalette(const Config *cfg, int reset)
+{
+	Color fresh[PALETTE_SIZE];
+	int loaded[PALETTE_SIZE] = {0};
+	static int initialized;
+	int i, success = 1;
+
+	for (i = 0; i < PALETTE_SIZE; i++) {
+		if (initialized && !reset && !strcmp(cfg->colors[i], config.colors[i]))
+			continue;
+		if (!xloadcolor(i, cfg->colors[i], &fresh[i])) {
+			fprintf(stderr, "st: could not allocate color %d (%s)\n", i, cfg->colors[i]);
+			success = 0;
+			break;
+		}
+		loaded[i] = 1;
+	}
+
+	for (i = 0; i < PALETTE_SIZE; i++) {
+		if (!loaded[i])
+			continue;
+		if (!success)
+			XftColorFree(xw.dpy, xw.vis, xw.cmap, &fresh[i]);
+		else {
+			if (initialized)
+				XftColorFree(xw.dpy, xw.vis, xw.cmap, &dc.col[i]);
+			dc.col[i] = fresh[i];
+		}
+	}
+	if (success)
+		initialized = 1;
+	return success;
+}
+
 void
 xloadcols(void)
 {
-	int i;
-	static int loaded;
-	Color *cp;
-
-	if (loaded) {
-		for (cp = dc.col; cp < &dc.col[dc.collen]; ++cp)
-			XftColorFree(xw.dpy, xw.vis, xw.cmap, cp);
-	} else {
-		dc.collen = MAX(LEN(colorname), 256);
-		dc.col = xmalloc(dc.collen * sizeof(Color));
-	}
-
-	for (i = 0; i < dc.collen; i++)
-		if (!xloadcolor(i, NULL, &dc.col[i])) {
-			if (colorname[i])
-				die("could not allocate color '%s'\n", colorname[i]);
-			else
-				die("could not allocate color %d\n", i);
-		}
-
-	loaded = 1;
+	xloadpalette(&config, 1);
 }
 
 int
 xgetcolor(int x, unsigned char *r, unsigned char *g, unsigned char *b)
 {
-	if (!BETWEEN(x, 0, dc.collen - 1))
+	if (!BETWEEN(x, 0, PALETTE_SIZE - 1))
 		return 1;
 
 	*r = dc.col[x].color.red >> 8;
@@ -1032,10 +1066,10 @@ xsetcolorname(int x, const char *name)
 {
 	Color ncolor;
 
-	if (!BETWEEN(x, 0, dc.collen - 1))
+	if (!BETWEEN(x, 0, PALETTE_SIZE - 1))
 		return 1;
 
-	if (!xloadcolor(x, name, &ncolor))
+	if (!xloadcolor(x, name ? name : config.colors[x], &ncolor))
 		return 1;
 
 	XftColorFree(xw.dpy, xw.vis, xw.cmap, &dc.col[x]);
@@ -1058,8 +1092,8 @@ xclear(int x1, int y1, int x2, int y2)
 void
 xhints(void)
 {
-	XClassHint class = {opt_name ? opt_name : termname,
-	                    opt_class ? opt_class : termname};
+	XClassHint class = {opt_name ? opt_name : config.startup.termname,
+	                    opt_class ? opt_class : config.startup.termname};
 	XWMHints wm = {.flags = InputHint, .input = 1};
 	XSizeHints *sizeh;
 
@@ -1070,10 +1104,10 @@ xhints(void)
 	sizeh->width = win.w;
 	sizeh->height_inc = 1;
 	sizeh->width_inc = 1;
-	sizeh->base_height = 2 * borderpx;
-	sizeh->base_width = 2 * borderpx;
-	sizeh->min_height = win.ch + 2 * borderpx;
-	sizeh->min_width = win.cw + 2 * borderpx;
+	sizeh->base_height = 2 * config.borderpx;
+	sizeh->base_width = 2 * config.borderpx;
+	sizeh->min_height = win.ch + 2 * config.borderpx;
+	sizeh->min_width = win.cw + 2 * config.borderpx;
 	if (xw.isfixed) {
 		sizeh->flags |= PMaxSize;
 		sizeh->min_width = sizeh->max_width = win.w;
@@ -1174,105 +1208,107 @@ xloadfont(Font *f, FcPattern *pattern)
 	f->rbearing = f->match->max_advance_width;
 
 	f->height = f->ascent + f->descent;
-	f->width = DIVCEIL(extents.xOff, strlen(ascii_printable));
+	f->width = DIVCEIL(extents.xOff, (int)strlen(ascii_printable));
 
 	return 0;
 }
 
-void
-xloadfonts(const char *fontstr, double fontsize)
+static int
+xpreparefonts(Fonts *fonts, const Config *cfg, double zoomsize)
 {
+	const char *fontstr = opt_font ? opt_font : cfg->font;
 	FcPattern *pattern;
-	double fontval;
+	double size;
+	int success = 0;
 
 	if (fontstr[0] == '-')
 		pattern = XftXlfdParse(fontstr, False, False);
 	else
 		pattern = FcNameParse((const FcChar8 *)fontstr);
-
 	if (!pattern)
-		die("can't open font %s\n", fontstr);
+		return 0;
 
-	if (fontsize > 1) {
+	if (zoomsize > 0) {
 		FcPatternDel(pattern, FC_PIXEL_SIZE);
 		FcPatternDel(pattern, FC_SIZE);
-		FcPatternAddDouble(pattern, FC_PIXEL_SIZE, (double)fontsize);
-		usedfontsize = fontsize;
-	} else {
-		if (FcPatternGetDouble(pattern, FC_PIXEL_SIZE, 0, &fontval) ==
-				FcResultMatch) {
-			usedfontsize = fontval;
-		} else if (FcPatternGetDouble(pattern, FC_SIZE, 0, &fontval) ==
-				FcResultMatch) {
-			usedfontsize = -1;
-		} else {
-			/*
-			 * Default font size is 12, if none given. This is to
-			 * have a known usedfontsize value.
-			 */
-			FcPatternAddDouble(pattern, FC_PIXEL_SIZE, 12);
-			usedfontsize = 12;
-		}
-		if (defaultfontsize <= 0)
-			defaultfontsize = usedfontsize;
+		FcPatternAddDouble(pattern, FC_PIXEL_SIZE, zoomsize);
+	} else if (FcPatternGetDouble(pattern, FC_PIXEL_SIZE, 0, &size) != FcResultMatch &&
+	           FcPatternGetDouble(pattern, FC_SIZE, 0, &size) != FcResultMatch) {
+		FcPatternAddDouble(pattern, FC_PIXEL_SIZE, 12);
 	}
 
-	if (xloadfont(&dc.font, pattern))
-		die("can't open font %s\n", fontstr);
+	/* Bound the requested size before asking FreeType to open the face. */
+	if (FcPatternGetDouble(pattern, FC_PIXEL_SIZE, 0, &size) != FcResultMatch &&
+	    FcPatternGetDouble(pattern, FC_SIZE, 0, &size) != FcResultMatch)
+		goto done;
+	if (!isfinite(size) || !BETWEEN(size, 1, 256))
+		goto done;
 
-	if (usedfontsize < 0) {
-		FcPatternGetDouble(dc.font.match->pattern,
-		                   FC_PIXEL_SIZE, 0, &fontval);
-		usedfontsize = fontval;
-		if (defaultfontsize <= 0 && fontsize == 0)
-			defaultfontsize = fontval;
-	}
+	if (xloadfont(&fonts->font, pattern))
+		goto done;
+	if (FcPatternGetDouble(fonts->font.match->pattern, FC_PIXEL_SIZE, 0, &size) != FcResultMatch ||
+	    !isfinite(size) || !BETWEEN(size, 1, 512))
+		goto done;
+	fonts->size = zoomsize > 0 ? zoomsize : size;
 
-	/* Setting character width and height. */
-	win.cw = ceilf(dc.font.width * cwscale);
-	win.ch = ceilf(dc.font.height * chscale);
+	fonts->cw = MAX(1, (int)ceil(fonts->font.width * cfg->cwscale));
+	fonts->ch = MAX(1, (int)ceil(fonts->font.height * cfg->chscale));
+	if (fonts->cw > 1024 || fonts->ch > 1024)
+		goto done;
 
 	FcPatternDel(pattern, FC_SLANT);
 	FcPatternAddInteger(pattern, FC_SLANT, FC_SLANT_ITALIC);
-	if (xloadfont(&dc.ifont, pattern))
-		die("can't open font %s\n", fontstr);
+	if (xloadfont(&fonts->ifont, pattern))
+		goto done;
 
 	FcPatternDel(pattern, FC_WEIGHT);
 	FcPatternAddInteger(pattern, FC_WEIGHT, FC_WEIGHT_BOLD);
-	if (xloadfont(&dc.ibfont, pattern))
-		die("can't open font %s\n", fontstr);
+	if (xloadfont(&fonts->ibfont, pattern))
+		goto done;
 
 	FcPatternDel(pattern, FC_SLANT);
 	FcPatternAddInteger(pattern, FC_SLANT, FC_SLANT_ROMAN);
-	if (xloadfont(&dc.bfont, pattern))
-		die("can't open font %s\n", fontstr);
-
+	success = !xloadfont(&fonts->bfont, pattern);
+done:
 	FcPatternDestroy(pattern);
+	if (!success)
+		xfreefonts(fonts);
+	return success;
 }
 
-void
+static void
 xunloadfont(Font *f)
 {
-	XftFontClose(xw.dpy, f->match);
-	FcPatternDestroy(f->pattern);
+	if (f->match)
+		XftFontClose(xw.dpy, f->match);
+	if (f->pattern)
+		FcPatternDestroy(f->pattern);
 	if (f->set)
 		FcFontSetDestroy(f->set);
 }
 
-void
-xunloadfonts(void)
+static void
+xfreefonts(Fonts *fonts)
 {
-	/* Clear Harfbuzz font cache. */
-	hbunloadfonts();
+	xunloadfont(&fonts->font);
+	xunloadfont(&fonts->bfont);
+	xunloadfont(&fonts->ifont);
+	xunloadfont(&fonts->ibfont);
+}
 
-	/* Free the loaded fonts in the font cache.  */
+static void
+xusefonts(Fonts *fonts)
+{
+	/* Clear both caches before releasing the faces used for drawing. */
+	hbunloadfonts();
 	while (frclen > 0)
 		XftFontClose(xw.dpy, frc[--frclen].font);
+	xfreefonts(&dc.fonts);
 
-	xunloadfont(&dc.font);
-	xunloadfont(&dc.bfont);
-	xunloadfont(&dc.ifont);
-	xunloadfont(&dc.ibfont);
+	dc.fonts = *fonts;
+	win.cw = fonts->cw;
+	win.ch = fonts->ch;
+	usedfontsize = fonts->size;
 }
 
 int
@@ -1330,9 +1366,12 @@ xicdestroy(XIC xim, XPointer client, XPointer call)
 }
 
 void
-xinit(int cols, int rows)
+xinit(void)
 {
 	XGCValues gcvalues;
+	Config base, candidate;
+	unsigned int cols, rows;
+	int maxw, maxh;
 	Window parent, root;
 	pid_t thispid = getpid();
 
@@ -1341,20 +1380,35 @@ xinit(int cols, int rows)
 	xw.scr = XDefaultScreen(xw.dpy);
     xw.vis = XDefaultVisual(xw.dpy, xw.scr);
 
-	/* font */
 	if (!FcInit())
 		die("could not init fontconfig.\n");
-
-	usedfont = (opt_font == NULL)? font : opt_font;
-	xloadfonts(usedfont, 0);
-
-	/* colors */
 	xw.cmap = XDefaultColormap(xw.dpy, xw.scr);
-	xloadcols();
 
-	/* adjust fixed window geometry */
-	win.w = 2 * win.hborderpx + 2 * borderpx + cols * win.cw;
-	win.h = 2 * win.vborderpx + 2 * borderpx + rows * win.ch;
+	configinit();
+	configchanged();
+	base = configdefaults;
+	xrdbload(&base);
+	candidate = base;
+	if ((!configread(&candidate) || !xapplyconfig(&candidate, 1)) &&
+	    !xapplyconfig(&base, 1) && !xapplyconfig(&configdefaults, 1))
+		die("could not load default font or palette\n");
+
+	if (opt_noalt)
+		config.startup.allowaltscreen = 0;
+	cols = config.startup.cols;
+	rows = config.startup.rows;
+	if (opt_geometry)
+		xw.gm = XParseGeometry(opt_geometry, &xw.l, &xw.t, &cols, &rows);
+
+	/* Keep large configured grids within a usable X11 drawable size. */
+	maxw = MAX(4096, DisplayWidth(xw.dpy, xw.scr)) - 2 * config.borderpx;
+	maxh = MAX(4096, DisplayHeight(xw.dpy, xw.scr)) - 2 * config.borderpx;
+	cols = MIN(MAX(cols, 1U), (unsigned int)(maxw / win.cw));
+	rows = MIN(MAX(rows, 1U), (unsigned int)MIN(HISTSIZE, maxh / win.ch));
+	tnew(cols, rows);
+
+	win.w = 2 * config.borderpx + cols * win.cw;
+	win.h = 2 * config.borderpx + rows * win.ch;
 	if (xw.gm & XNegative)
 		xw.l += DisplayWidth(xw.dpy, xw.scr) - win.w - 2;
 	if (xw.gm & YNegative)
@@ -1400,23 +1454,7 @@ xinit(int cols, int rows)
 	                                       ximinstantiate, NULL);
 	}
 
-	/* white cursor, black outline */
-	cursor = XCreateFontCursor(xw.dpy, mouseshape);
-	XDefineCursor(xw.dpy, xw.win, cursor);
-
-	if (XParseColor(xw.dpy, xw.cmap, colorname[mousefg], &xmousefg) == 0) {
-		xmousefg.red   = 0xffff;
-		xmousefg.green = 0xffff;
-		xmousefg.blue  = 0xffff;
-	}
-
-	if (XParseColor(xw.dpy, xw.cmap, colorname[mousebg], &xmousebg) == 0) {
-		xmousebg.red   = 0x0000;
-		xmousebg.green = 0x0000;
-		xmousebg.blue  = 0x0000;
-	}
-
-	XRecolorCursor(xw.dpy, cursor, &xmousefg, &xmousebg);
+	xpointer(1);
 
 	xw.xembed = XInternAtom(xw.dpy, "_XEMBED", False);
 	xw.wmdeletewin = XInternAtom(xw.dpy, "WM_DELETE_WINDOW", False);
@@ -1471,15 +1509,15 @@ xinit(int cols, int rows)
 void
 xresetfontsettings(ushort mode, Font **font, int *frcflags)
 {
-	*font = &dc.font;
+	*font = &dc.fonts.font;
 	if ((mode & ATTR_ITALIC) && (mode & ATTR_BOLD)) {
-		*font = &dc.ibfont;
+		*font = &dc.fonts.ibfont;
 		*frcflags = FRC_ITALICBOLD;
 	} else if (mode & ATTR_ITALIC) {
-		*font = &dc.ifont;
+		*font = &dc.fonts.ifont;
 		*frcflags = FRC_ITALIC;
 	} else if (mode & ATTR_BOLD) {
-		*font = &dc.bfont;
+		*font = &dc.fonts.bfont;
 		*frcflags = FRC_BOLD;
 	}
 }
@@ -1489,7 +1527,7 @@ xmakeglyphfontspecs(XftGlyphFontSpec *specs, const Glyph *glyphs, int len, int x
 {
 	float winx = win.hborderpx + x * win.cw, winy = win.vborderpx + y * win.ch, xp, yp;
 	ushort mode, prevmode = USHRT_MAX;
-	Font *font = &dc.font;
+	Font *font = &dc.fonts.font;
 	int frcflags = FRC_NORMAL;
 	float runewidth = win.cw;
 	Rune rune;
@@ -1718,11 +1756,11 @@ xdrawglyphfontspecs(const XftGlyphFontSpec *specs, Glyph base, int len, int x, i
 
 	/* Fallback on color display for attributes not supported by the font */
 	if (base.mode & ATTR_ITALIC && base.mode & ATTR_BOLD) {
-		if (dc.ibfont.badslant || dc.ibfont.badweight)
-			base.fg = defaultattr;
-	} else if ((base.mode & ATTR_ITALIC && dc.ifont.badslant) ||
-	    (base.mode & ATTR_BOLD && dc.bfont.badweight)) {
-		base.fg = defaultattr;
+		if (dc.fonts.ibfont.badslant || dc.fonts.ibfont.badweight)
+			base.fg = config.defaultattr;
+	} else if ((base.mode & ATTR_ITALIC && dc.fonts.ifont.badslant) ||
+	    (base.mode & ATTR_BOLD && dc.fonts.bfont.badweight)) {
+		base.fg = config.defaultattr;
 	}
 
 	if (IS_TRUECOL(base.fg)) {
@@ -1839,10 +1877,10 @@ xdrawglyphfontspecs(const XftGlyphFontSpec *specs, Glyph base, int len, int x, i
 		decor = dc.col[decorcolor];
 	}
 	decor.color.alpha = 0xffff;
-	decor.pixel |= 0xff << 24;
+	decor.pixel |= 0xffUL << 24;
 
 	/* Float thickness, used as a base to compute other values. */
-	float fthick = dc.font.height / 18.0;
+	float fthick = dc.fonts.font.height / 18.0;
 	/* Integer thickness in pixels. Must not be 0. */
 	int thick = MAX(1, roundf(fthick));
 	/* The default gap between the baseline and a single underline. */
@@ -1855,7 +1893,7 @@ xdrawglyphfontspecs(const XftGlyphFontSpec *specs, Glyph base, int len, int x, i
 	/* Render the underline before the glyphs. */
 	if (base.mode & ATTR_UNDERLINE) {
 		uint32_t style = tgetdecorstyle(&base);
-		int liney = winy + dc.font.ascent + gap;
+		int liney = winy + dc.fonts.font.ascent + gap;
 		/* Adjust liney to guarantee that a single underline fits. */
 		liney -= MAX(0, liney + thick - (winy + win.ch));
 		if (style == UNDERLINE_DOUBLE) {
@@ -1891,7 +1929,7 @@ xdrawglyphfontspecs(const XftGlyphFontSpec *specs, Glyph base, int len, int x, i
 
 	/* Render strikethrough. Alway use the fg color. */
 	if (base.mode & ATTR_STRUCK) {
-		XftDrawRect(xw.draw, fg, winx, winy + 2 * dc.font.ascent / 3,
+		XftDrawRect(xw.draw, fg, winx, winy + 2 * dc.fonts.font.ascent / 3,
 			    width, thick);
 	}
 }
@@ -1990,8 +2028,8 @@ xdrawcursor(int cx, int cy, Glyph g, int ox, int oy, Glyph og, Line line, int le
 			XftDrawRect(xw.draw, &drawcol,
 					win.hborderpx + cx * win.cw,
 					win.vborderpx + (cy + 1) * win.ch - \
-						cursorthickness,
-					win.cw, cursorthickness);
+						config.cursorthickness,
+					win.cw, config.cursorthickness);
 			break;
 		case 5: /* blinking bar */
 			if (IS_SET(MODE_BLINK))
@@ -2001,14 +2039,14 @@ xdrawcursor(int cx, int cy, Glyph g, int ox, int oy, Glyph og, Line line, int le
 			XftDrawRect(xw.draw, &drawcol,
 					win.hborderpx + cx * win.cw,
 					win.vborderpx + cy * win.ch,
-					cursorthickness, win.ch);
+					config.cursorthickness, win.ch);
 			break;
 		case 7: /* blinking st cursor */
 			if (IS_SET(MODE_BLINK))
 				break;
 			/* FALLTHROUGH */
 		case 8: /* steady st cursor */
-			g.u = stcursor;
+			g.u = config.stcursor;
 			xdrawglyph(g, cx, cy);
 			break;
 		}
@@ -2266,8 +2304,8 @@ xximspot(int x, int y)
 	if (xw.ime.xic == NULL)
 		return;
 
-	xw.ime.spot.x = borderpx + x * win.cw;
-	xw.ime.spot.y = borderpx + (y + 1) * win.ch;
+	xw.ime.spot.x = config.borderpx + x * win.cw;
+	xw.ime.spot.y = config.borderpx + (y + 1) * win.ch;
 
 	XSetICValues(xw.ime.xic, XNPreeditAttributes, xw.ime.spotlist, NULL);
 }
@@ -2341,8 +2379,8 @@ xbell(void)
 {
 	if (!(IS_SET(MODE_FOCUSED)))
 		xseturgency(1);
-	if (bellvolume)
-		XkbBell(xw.dpy, xw.win, bellvolume, (Atom)NULL);
+	if (config.bellvolume)
+		XkbBell(xw.dpy, xw.win, config.bellvolume, (Atom)NULL);
 }
 
 void
@@ -2441,7 +2479,7 @@ kpress(XEvent *ev)
 		}
 	}
 
-	/* 2. custom keys from config.h */
+	/* 2. custom keys from keymap.h */
 	if ((customkey = kmap(ksym, e->state))) {
 		ttywrite(customkey, strlen(customkey), 1);
 		return;
@@ -2630,9 +2668,11 @@ run(void)
 	XEvent ev;
 	int w = win.w, h = win.h;
 	fd_set rfd;
-	int xfd = XConnectionNumber(xw.dpy), ttyfd, xev, drawing;
-	struct timespec seltv, *tv, now, lastblink, trigger;
-	double timeout;
+	int xfd = XConnectionNumber(xw.dpy), ptyfd, xev, drawing;
+	struct timespec seltv, now, lastblink, trigger, before, lastcheck;
+	double timeout, wait, elapsed;
+	int changed, manual;
+	enum { CONFIG_CHECK_MS = 500 };
 
 	/* Waiting for window mapping */
 	do {
@@ -2650,15 +2690,19 @@ run(void)
 		}
 	} while (ev.type != MapNotify);
 
-	ttyfd = ttynew(opt_line, shell, opt_io, opt_cmd);
+	ttynew(opt_line, config.startup.shell, opt_io, opt_cmd);
 	cresize(w, h);
+	clock_gettime(CLOCK_MONOTONIC, &lastcheck);
 
 	for (timeout = -1, drawing = 0, lastblink = (struct timespec){0};;) {
+		ttycheckchild();
+		ptyfd = ttyfd();
 		FD_ZERO(&rfd);
-		FD_SET(ttyfd, &rfd);
+		if (ptyfd >= 0)
+			FD_SET(ptyfd, &rfd);
 		FD_SET(xfd, &rfd);
 
-		if (XPending(xw.dpy) || ttyread_pending())
+		if (XPending(xw.dpy) || (ptyfd >= 0 && ttyread_pending()))
 			timeout = 0;  /* existing events might not set xfd */
 
 		/* Decrease the timeout if there are active animations. */
@@ -2668,18 +2712,32 @@ run(void)
 					      : MIN(timeout,
 						    graphics_next_redraw_delay);
 
-		seltv.tv_sec = timeout / 1E3;
-		seltv.tv_nsec = 1E6 * (timeout - 1E3 * seltv.tv_sec);
-		tv = timeout >= 0 ? &seltv : NULL;
+		/* Check the file even when the terminal is idle. Keep redraw deadlines separate. */
+		clock_gettime(CLOCK_MONOTONIC, &before);
+		wait = MAX(0, CONFIG_CHECK_MS - TIMEDIFF(before, lastcheck));
+		if (reloadrequested)
+			wait = 0;
+		if (timeout >= 0)
+			wait = MIN(wait, timeout);
+		seltv.tv_sec = wait / 1E3;
+		seltv.tv_nsec = 1E6 * (wait - 1E3 * seltv.tv_sec);
 
-		if (pselect(MAX(xfd, ttyfd)+1, &rfd, NULL, NULL, tv, NULL) < 0) {
+		if (pselect(MAX(xfd, ptyfd)+1, &rfd, NULL, NULL, &seltv, NULL) < 0) {
 			if (errno == EINTR)
 				continue;
 			die("select failed: %s\n", strerror(errno));
 		}
 		clock_gettime(CLOCK_MONOTONIC, &now);
+		changed = 0;
+		manual = reloadrequested;
+		if (manual || TIMEDIFF(now, lastcheck) >= CONFIG_CHECK_MS) {
+			reloadrequested = 0;
+			lastcheck = now;
+			if (configchanged() || manual)
+				changed = xreload();
+		}
 
-		int ttyin = FD_ISSET(ttyfd, &rfd) || ttyread_pending();
+		int ttyin = ptyfd >= 0 && (FD_ISSET(ptyfd, &rfd) || ttyread_pending());
 		if (ttyin)
 			ttyread();
 
@@ -2693,6 +2751,16 @@ run(void)
 				(handler[ev.type])(&ev);
 		}
 
+		/* A configuration check alone does not need a frame. */
+		if (!ttyin && !xev && !changed && wait != timeout) {
+			elapsed = TIMEDIFF(now, before);
+			if (timeout < 0 || elapsed < timeout) {
+				if (timeout >= 0)
+					timeout -= elapsed;
+				continue;
+			}
+		}
+
 		/*
 		 * To reduce flicker and tearing, when new content or event
 		 * triggers drawing, we first wait a bit to ensure we got
@@ -2704,7 +2772,7 @@ run(void)
 		 * maximum latency intervals during `cat huge.txt`, and perfect
 		 * sync with periodic updates from animations/key-repeats/etc.
 		 */
-		if (ttyin || xev) {
+		if (ttyin || xev || changed) {
 			if (!drawing) {
 				trigger = now;
 				if (IS_SET(MODE_BLINK)) {
@@ -2713,13 +2781,13 @@ run(void)
 				lastblink = now;
 				drawing = 1;
 			}
-			timeout = (maxlatency - TIMEDIFF(now, trigger)) \
-			          / maxlatency * minlatency;
+			timeout = (config.maxlatency - TIMEDIFF(now, trigger)) \
+			          / config.maxlatency * config.minlatency;
 			if (timeout > 0)
 				continue;  /* we have time, try to find idle */
 		}
 
-		if (tinsync(su_timeout)) {
+		if (tinsync(config.su_timeout)) {
 			/*
 			 * on synchronized-update draw-suspension: don't reset
 			 * drawing so that we draw ASAP once we can (just after
@@ -2727,21 +2795,21 @@ run(void)
 			 * draw now but we skip. we set timeout > 0 to draw on
 			 * SU-timeout even without new content.
 			 */
-			timeout = minlatency;
+			timeout = config.minlatency;
 			continue;
 		}
 
 		/* idle detected or maxlatency exhausted -> draw */
 		timeout = -1;
-		if (blinktimeout && (cursorblinks || tattrset(ATTR_BLINK))) {
-			timeout = blinktimeout - TIMEDIFF(now, lastblink);
+		if (config.blinktimeout && (cursorblinks || tattrset(ATTR_BLINK))) {
+			timeout = config.blinktimeout - TIMEDIFF(now, lastblink);
 			if (timeout <= 0) {
-				if (-timeout > blinktimeout) /* start visible */
+				if (-timeout > config.blinktimeout) /* start visible */
 					win.mode |= MODE_BLINK;
 				win.mode ^= MODE_BLINK;
 				tsetdirtattr(ATTR_BLINK);
 				lastblink = now;
-				timeout = blinktimeout;
+				timeout = config.blinktimeout;
 			}
 		}
 
@@ -2752,116 +2820,175 @@ run(void)
 }
 
 
-#define XRESOURCE_LOAD_META(NAME)					\
-	if(!XrmGetResource(xrdb, "st." NAME, "st." NAME, &type, &ret))	\
-		XrmGetResource(xrdb, "*." NAME, "*." NAME, &type, &ret); \
-	if (ret.addr != NULL && !strncmp("String", type, 64))
-
-#define XRESOURCE_LOAD_STRING(NAME, DST)	\
-	XRESOURCE_LOAD_META(NAME)		\
-		DST = ret.addr;
-
-#define XRESOURCE_LOAD_CHAR(NAME, DST)		\
-	XRESOURCE_LOAD_META(NAME)		\
-		DST = ret.addr[0];
-
-#define XRESOURCE_LOAD_INTEGER(NAME, DST)		\
-	XRESOURCE_LOAD_META(NAME)			\
-		DST = strtoul(ret.addr, NULL, 10);
-
-#define XRESOURCE_LOAD_FLOAT(NAME, DST)		\
-	XRESOURCE_LOAD_META(NAME)		\
-		DST = strtof(ret.addr, NULL);
-
-void
-xrdb_load(void)
+static const char *
+xresource(XrmDatabase db, const char *prefix, const char *key)
 {
-	/* XXX */
-	char *xrm;
-	char *type;
-	XrmDatabase xrdb;
-	XrmValue ret;
-	Display *dpy;
+	char name[64], *type;
+	XrmValue value;
 
-	if(!(dpy = XOpenDisplay(NULL)))
-		die("Can't open display\n");
+	snprintf(name, sizeof(name), "%s.%s", prefix, key);
+	if (XrmGetResource(db, name, name, &type, &value) && !strcmp(type, "String"))
+		return value.addr;
+	return NULL;
+}
+
+static void
+xrdbload(Config *cfg)
+{
+	static const struct {
+		const char *resource, *section, *key;
+	} legacy[] = {
+		{"font", "theme", "font"},
+		{"foreground", "theme", "foreground"},
+		{"background", "theme", "background"},
+		{"cursorColor", "theme", "cursor"},
+		{"reverse-cursor", "theme", "reverse-cursor"},
+		{"termname", "terminal", "term"},
+		{"blinktimeout", "cursor", "blink-ms"},
+		{"bellvolume", "terminal", "bell-volume"},
+		{"borderpx", "window", "padding"},
+		{"cursorstyle", "cursor", "style"},
+		{"cwscale", "theme", "cell-width-scale"},
+		{"chscale", "theme", "cell-height-scale"},
+	};
+	XrmDatabase db;
+	Atom type;
+	int format;
+	unsigned long size, rest;
+	unsigned char *value = NULL;
+	const char *setting;
+	char key[16];
+
+	/* Read the live root property. XResourceManagerString is a connection snapshot. */
+	if (XGetWindowProperty(xw.dpy, RootWindow(xw.dpy, 0), XA_RESOURCE_MANAGER,
+	                       0, 65536, False, XA_STRING, &type, &format,
+	                       &size, &rest, &value) != Success)
+		return;
+	if (type != XA_STRING || format != 8 || rest || !value) {
+		if (value)
+			XFree(value);
+		return;
+	}
 
 	XrmInitialize();
-	xrm = XResourceManagerString(dpy);
+	db = XrmGetStringDatabase((const char *)value);
+	XFree(value);
+	if (!db)
+		return;
 
-	if (xrm != NULL) {
-		xrdb = XrmGetStringDatabase(xrm);
+	/* Start with mwm's normal window colors, as the other desktop apps do. */
+	if ((setting = xresource(db, "mwm", "normfg")))
+		configset(cfg, "theme", "foreground", setting);
+	if ((setting = xresource(db, "mwm", "normbg")))
+		configset(cfg, "theme", "background", setting);
 
-		/* handling colors here without macros to do via loop. */
-		int i = 0;
-		char loadValue[12] = "";
-		for (i = 0; i < 256; i++)
-		{
-			sprintf(loadValue, "%s%d", "st.color", i);
-
-			if(!XrmGetResource(xrdb, loadValue, loadValue, &type, &ret))
-			{
-				sprintf(loadValue, "%s%d", "*.color", i);
-				if (!XrmGetResource(xrdb, loadValue, loadValue, &type, &ret))
-					/* reset if not found (unless in range for defaults). */
-					if (i > 15)
-						colorname[i] = NULL;
-			}
-
-			if (ret.addr != NULL && !strncmp("String", type, 64))
-				colorname[i] = ret.addr;
-		}
-
-		XRESOURCE_LOAD_STRING("foreground", colorname[defaultfg]);
-		XRESOURCE_LOAD_STRING("background", colorname[defaultbg]);
-		XRESOURCE_LOAD_STRING("cursorColor", colorname[defaultcs])
-		else {
-		  // this looks confusing because we are chaining off of the if
-		  // in the macro. probably we should be wrapping everything blocks
-		  // so this isn't possible...
-		  defaultcs = defaultfg;
-		}
-		XRESOURCE_LOAD_STRING("reverse-cursor", colorname[defaultrcs])
-		else {
-		  // see above.
-		  defaultrcs = defaultbg;
-		}
-
-		XRESOURCE_LOAD_STRING("font", font);
-		XRESOURCE_LOAD_STRING("termname", termname);
-
-		XRESOURCE_LOAD_INTEGER("blinktimeout", blinktimeout);
-		XRESOURCE_LOAD_INTEGER("bellvolume", bellvolume);
-		XRESOURCE_LOAD_INTEGER("borderpx", borderpx);
-		XRESOURCE_LOAD_INTEGER("cursorstyle", cursorstyle);
-
-		XRESOURCE_LOAD_FLOAT("cwscale", cwscale);
-		XRESOURCE_LOAD_FLOAT("chscale", chscale);
+	for (int i = 0; i < 256; i++) {
+		snprintf(key, sizeof(key), "color%d", i);
+		if ((setting = xresource(db, "st", key)))
+			configset(cfg, "theme", key, setting);
 	}
-	XFlush(dpy);
+	for (size_t i = 0; i < LEN(legacy); i++)
+		if ((setting = xresource(db, "st", legacy[i].resource)))
+			configset(cfg, legacy[i].section, legacy[i].key, setting);
+
+	if (!xresource(db, "st", "cursorColor") &&
+	    strcmp(cfg->colors[defaultfg], configdefaults.colors[defaultfg]))
+		configset(cfg, "theme", "cursor", cfg->colors[defaultfg]);
+	if (!xresource(db, "st", "reverse-cursor") &&
+	    strcmp(cfg->colors[defaultbg], configdefaults.colors[defaultbg]))
+		configset(cfg, "theme", "reverse-cursor", cfg->colors[defaultbg]);
+
+	XrmDestroyDatabase(db);
 }
 
-void
+static void
+xpointer(int newshape)
+{
+	const XRenderColor *fg = &dc.col[config.mousefg].color;
+	const XRenderColor *bg = &dc.col[config.mousebg].color;
+	XColor foreground = {.red = fg->red, .green = fg->green, .blue = fg->blue};
+	XColor background = {.red = bg->red, .green = bg->green, .blue = bg->blue};
+
+	if (newshape) {
+		if (cursor)
+			XFreeCursor(xw.dpy, cursor);
+		cursor = XCreateFontCursor(xw.dpy, config.mouseshape);
+		if (!IS_SET(MODE_MOUSE))
+			XDefineCursor(xw.dpy, xw.win, cursor);
+	}
+	XRecolorCursor(xw.dpy, cursor, &foreground, &background);
+}
+
+static int
+xapplyconfig(const Config *next, int initial)
+{
+	Fonts fonts = {0};
+	int fontchanged = initial || (!opt_font && strcmp(next->font, config.font));
+	int newfonts = fontchanged || next->cwscale != config.cwscale ||
+	               next->chscale != config.chscale;
+	int layout = newfonts || next->borderpx != config.borderpx ||
+	             next->anysize_halign != config.anysize_halign ||
+	             next->anysize_valign != config.anysize_valign;
+	int newshape = next->mouseshape != config.mouseshape;
+	int newcursor = initial || next->cursorstyle != config.cursorstyle;
+	int newblink = next->blinktimeout != config.blinktimeout;
+	double size = fontchanged || usedfontsize == defaultfontsize ? 0 : usedfontsize;
+
+	if (newfonts && !xpreparefonts(&fonts, next, size)) {
+		fprintf(stderr, "st: could not load font '%s'\n", opt_font ? opt_font : next->font);
+		return 0;
+	}
+	if (!xloadpalette(next, 0)) {
+		xfreefonts(&fonts);
+		return 0;
+	}
+
+	config = *next;
+	if (newfonts) {
+		xusefonts(&fonts);
+		if (fontchanged)
+			defaultfontsize = usedfontsize;
+	}
+	if (newcursor)
+		xsetcursor(config.cursorstyle);
+	if (newcursor || newblink)
+		win.mode &= ~MODE_BLINK;
+	if (!initial) {
+		xpointer(newshape);
+		XSetWindowBackground(xw.dpy, xw.win, dc.col[defaultbg].pixel);
+		if (layout) {
+			cresize(0, 0);
+			xhints();
+		} else {
+			xclear(0, 0, win.w, win.h);
+			tfulldirt();
+		}
+	}
+	return 1;
+}
+
+static int
+xreload(void)
+{
+	Config next = configdefaults;
+
+	xrdbload(&next);
+	if (!configread(&next))
+		return 0;
+	next.startup = config.startup;
+	if (!xapplyconfig(&next, 0)) {
+		configerror("keeping the previous settings");
+		return 0;
+	}
+	return 1;
+}
+
+static void
 reload(int sig)
 {
-	xrdb_load();
-
-	/* colors, fonts */
-	xloadcols();
-	xunloadfonts();
-	xloadfonts(font, 0);
-
-	/* pretend the window just got resized */
-	cresize(win.w, win.h);
-
-	redraw();
-
-	/* triggers re-render if we're visible. */
-	ttywrite("\033[O", 3, 1);
-
-	signal(SIGUSR1, reload);
+	(void)sig;
+	reloadrequested = 1;
 }
-
 
 void
 usage(void)
@@ -2881,11 +3008,10 @@ main(int argc, char *argv[])
 {
 	xw.l = xw.t = 0;
 	xw.isfixed = False;
-	xsetcursor(cursorstyle);
 
 	ARGBEGIN {
 	case 'a':
-		allowaltscreen = 0;
+		opt_noalt = 1;
 		break;
 	case 'c':
 		opt_class = EARGF(usage());
@@ -2898,8 +3024,7 @@ main(int argc, char *argv[])
 		opt_font = EARGF(usage());
 		break;
 	case 'g':
-		xw.gm = XParseGeometry(EARGF(usage()),
-				&xw.l, &xw.t, &cols, &rows);
+		opt_geometry = EARGF(usage());
 		break;
 	case 'i':
 		xw.isfixed = 1;
@@ -2936,12 +3061,10 @@ run:
 
 	setlocale(LC_CTYPE, "");
 	XSetLocaleModifiers("");
-	xrdb_load();
-	signal(SIGUSR1, reload);
-	cols = MAX(cols, 1);
-	rows = MAX(rows, 1);
-	tnew(cols, rows);
-	xinit(cols, rows);
+	struct sigaction action = {.sa_handler = reload, .sa_flags = SA_RESTART};
+	sigemptyset(&action.sa_mask);
+	sigaction(SIGUSR1, &action, NULL);
+	xinit();
 	xsetenv();
 	selinit();
 	run();

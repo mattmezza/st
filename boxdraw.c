@@ -4,6 +4,7 @@
  */
 
 #include <X11/Xft/Xft.h>
+#include "config.h"
 #include "st.h"
 #include "boxdraw_data.h"
 
@@ -30,17 +31,17 @@ int
 isboxdraw(Rune u)
 {
 	Rune block = u & ~0xff;
-	return (boxdraw && block == 0x2500 && boxdata[(uint8_t)u]) ||
-	       (boxdraw_braille && block == 0x2800);
+	return (config.startup.boxdraw && block == 0x2500 && boxdata[(uint8_t)u]) ||
+	       (config.startup.boxdraw_braille && block == 0x2800);
 }
 
 /* the "index" is actually the entire shape data encoded as ushort */
 ushort
 boxdrawindex(const Glyph *g)
 {
-	if (boxdraw_braille && (g->u & ~0xff) == 0x2800)
+	if (config.startup.boxdraw_braille && (g->u & ~0xff) == 0x2800)
 		return BRL | (uint8_t)g->u;
-	if (boxdraw_bold && (g->mode & ATTR_BOLD))
+	if (config.startup.boxdraw_bold && (g->mode & ATTR_BOLD))
 		return BDB | boxdata[(uint8_t)g->u];
 	return boxdata[(uint8_t)g->u];
 }

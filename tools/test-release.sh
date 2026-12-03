@@ -1,6 +1,7 @@
 #!/bin/sh
-# Run with Xvfb, xauth, ncurses tools, and an installed monospace font.
+# Run with Xvfb, xauth, xrdb, Python 3, ncurses tools, and an installed monospace font.
 set -eu
+script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
@@ -16,3 +17,5 @@ timeout 20s xvfb-run -a "$work/bin/st" -f 'monospace:pixelsize=14' -e sh -ec '
     dd bs=1 count=11 of="$2" 2>/dev/null
 ' sh "$png" "$work/reply"
 cmp "$work/expected" "$work/reply"
+test -s "$work/share/st/config.ini"
+xvfb-run -a -s '-screen 0 1024x768x24 -noreset' python3 "$script_dir/test-config.py" "$work/bin/st"

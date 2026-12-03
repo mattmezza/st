@@ -20,17 +20,17 @@ you can manually run `tic -sx st.info`.
 
 ## How do I scroll back up?
 
+* Press Shift+Page Up or Shift+Page Down, or use the mouse wheel on the primary screen.
 * Using a terminal multiplexer.
 	* `st -e tmux` using C-b [
 	* `st -e screen` using C-a ESC
 * Using the excellent tool of [scroll](https://git.suckless.org/scroll/).
-* Using the scrollback [patch](https://st.suckless.org/patches/scrollback/).
 
 
 ## I would like to have utmp and/or scroll functionality by default
 
-You can add the absolute path of both programs in your config.h file. You only
-have to modify the value of utmp and scroll variables.
+Set the absolute paths in the `[terminal]` section of `config.ini` using the
+`utmp` and `scroll` keys. Open a new st window to use them.
 
 
 ## Why doesn't the Del key work in some programs?

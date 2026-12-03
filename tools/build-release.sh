@@ -127,6 +127,8 @@ if grep -Eq '[[:space:]]INTERP[[:space:]]' "$work/program-headers" ||
     exit 1
 fi
 test "$("$package/bin/st" -v 2>&1)" = "$package/bin/st ${tag#v}"
+mkdir -p "$package/share/st"
+cp "$source_dir/config.ini" "$package/share/st/"
 cp "$source_dir/st.desktop" "$package/share/applications/"
 sed "s/VERSION/${tag#v}/g" "$source_dir/st.1" > "$package/share/man/man1/st.1"
 tic -x -o "$package/terminfo" "$source_dir/st.info"

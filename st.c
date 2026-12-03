@@ -17,6 +17,7 @@
 #include <unistd.h>
 #include <wchar.h>
 
+#include "config.h"
 #include "st.h"
 #include "win.h"
 #include "graphics.h"
@@ -33,6 +34,7 @@
 #define UTF_INVALID   0xFFFD
 #define UTF_SIZ       4
 #define ESC_BUF_SIZ   (128*UTF_SIZ)
+#define VT_IDENT       "\033[?62c"
 #define ESC_ARG_SIZ   16
 #define STR_BUF_SIZ   ESC_BUF_SIZ
 #define STR_ARG_SIZ   ESC_ARG_SIZ
@@ -46,7 +48,7 @@
 #define ISCONTROLC0(c)		(BETWEEN(c, 0, 0x1f) || (c) == 0x7f)
 #define ISCONTROLC1(c)		(BETWEEN(c, 0x80, 0x9f))
 #define ISCONTROL(c)		(ISCONTROLC0(c) || ISCONTROLC1(c))
-#define ISDELIM(u)		(u && wcschr(worddelimiters, u))
+#define ISDELIM(u)		(u && wcschr(config.worddelimiters, u))
 
 #define TSCREEN term.screen[IS_SET(MODE_ALTSCREEN)]
 #define TLINEOFFSET(y) (((y) + TSCREEN.cur - TSCREEN.off + TSCREEN.size) % TSCREEN.size)
@@ -214,7 +216,6 @@ static void tsetscroll(int, int);
 static void tswapscreen(void);
 static void tsetmode(int, int, const int *, int);
 static int twrite(const char *, int, int);
-static void tfulldirt(void);
 static void tcontrolcode(uchar );
 static void tdectest(char );
 static void tdefutf8(char);
@@ -245,8 +246,9 @@ static Selection sel;
 static CSIEscape csiescseq;
 static STREscape strescseq;
 static int iofd = 1;
-static int cmdfd;
+static int cmdfd = -1;
 static pid_t pid;
+static volatile sig_atomic_t childchanged;
 
 static const uchar utfbyte[UTF_SIZ + 1] = {0x80,    0, 0xC0, 0xE0, 0xF0};
 static const uchar utfmask[UTF_SIZ + 1] = {0xC0, 0x80, 0xE0, 0xF0, 0xF8};
@@ -736,11 +738,11 @@ execsh(char *cmd, char **args)
 	if (args) {
 		prog = args[0];
 		arg = NULL;
-	} else if (scroll) {
-		prog = scroll;
-		arg = utmp ? utmp : sh;
-	} else if (utmp) {
-		prog = utmp;
+	} else if (*config.startup.scroll) {
+		prog = config.startup.scroll;
+		arg = *config.startup.utmp ? config.startup.utmp : sh;
+	} else if (*config.startup.utmp) {
+		prog = config.startup.utmp;
 		arg = NULL;
 	} else {
 		prog = sh;
@@ -755,7 +757,7 @@ execsh(char *cmd, char **args)
 	setenv("USER", pw->pw_name, 1);
 	setenv("SHELL", sh, 1);
 	setenv("HOME", pw->pw_dir, 1);
-	setenv("TERM", termname, 1);
+	setenv("TERM", config.startup.termname, 1);
 
 	signal(SIGCHLD, SIG_DFL);
 	signal(SIGHUP, SIG_DFL);
@@ -771,23 +773,42 @@ execsh(char *cmd, char **args)
 void
 sigchld(int a)
 {
+	childchanged = 1;
+}
+
+static void
+ttyreap(void)
+{
 	int stat;
 	pid_t p;
 
-	if ((p = waitpid(-1, &stat, WNOHANG)) < 0)
-		die("waiting for pid %hd failed: %s\n", pid, strerror(errno));
-
-	if (pid != p) {
-		/* reinstall sigchld handler */
-		signal(SIGCHLD, sigchld);
+	if (pid <= 0)
 		return;
-	}
 
-	if (WIFEXITED(stat) && WEXITSTATUS(stat))
-		die("child exited with status %d\n", WEXITSTATUS(stat));
-	else if (WIFSIGNALED(stat))
+	do {
+		p = waitpid(pid, &stat, WNOHANG);
+	} while (p < 0 && errno == EINTR);
+	if (!p)
+		return;
+	if (p < 0)
+		die("waiting for pid %ld failed: %s\n", (long)pid, strerror(errno));
+
+	if (WIFSIGNALED(stat))
 		die("child terminated due to signal %d\n", WTERMSIG(stat));
-	_exit(0);
+	if (!WIFEXITED(stat))
+		return;
+	if (WEXITSTATUS(stat))
+		die("child exited with status %d\n", WEXITSTATUS(stat));
+	exit(0);
+}
+
+void
+ttycheckchild(void)
+{
+	if (childchanged) {
+		childchanged = 0;
+		ttyreap();
+	}
 }
 
 void
@@ -796,9 +817,9 @@ stty(char **args)
 	char cmd[_POSIX_ARG_MAX], **p, *q, *s;
 	size_t n, siz;
 
-	if ((n = strlen(stty_args)) > sizeof(cmd)-1)
+	if ((n = strlen(config.startup.stty_args)) > sizeof(cmd)-1)
 		die("incorrect stty parameters\n");
-	memcpy(cmd, stty_args, n);
+	memcpy(cmd, config.startup.stty_args, n);
 	q = cmd + n;
 	siz = sizeof(cmd) - n;
 	for (p = args; p && (s = *p); ++p) {
@@ -814,9 +835,10 @@ stty(char **args)
 		perror("Couldn't call stty");
 }
 
-int
+void
 ttynew(const char *line, char *cmd, const char *out, char **args)
 {
+	struct sigaction action = { .sa_handler = sigchld, .sa_flags = SA_NOCLDSTOP | SA_RESTART };
 	int m, s;
 
 	if (out) {
@@ -835,12 +857,16 @@ ttynew(const char *line, char *cmd, const char *out, char **args)
 			    line, strerror(errno));
 		dup2(cmdfd, 0);
 		stty(args);
-		return cmdfd;
+		return;
 	}
 
 	/* seems to work fine on linux, openbsd and freebsd */
 	if (openpty(&m, &s, NULL, NULL, NULL) < 0)
 		die("openpty failed: %s\n", strerror(errno));
+
+	sigemptyset(&action.sa_mask);
+	if (sigaction(SIGCHLD, &action, NULL) < 0)
+		die("couldn't watch shell process: %s\n", strerror(errno));
 
 	switch (pid = fork()) {
 	case -1:
@@ -870,10 +896,26 @@ ttynew(const char *line, char *cmd, const char *out, char **args)
 #endif
 		close(s);
 		cmdfd = m;
-		signal(SIGCHLD, sigchld);
 		break;
 	}
+}
+
+int
+ttyfd(void)
+{
 	return cmdfd;
+}
+
+static void
+ttydisconnect(void)
+{
+	if (pid <= 0)
+		exit(0);
+
+	/* The slave can close before the child publishes its exit status. */
+	close(cmdfd);
+	cmdfd = -1;
+	ttyreap();
 }
 
 static int twrite_aborted = 0;
@@ -895,8 +937,16 @@ ttyread(void)
 
 	switch (ret) {
 	case 0:
-		exit(0);
+		ttydisconnect();
+		return 0;
 	case -1:
+		if (errno == EINTR)
+			return 0;
+		if (errno == EIO && pid > 0) {
+			/* Linux PTY masters report EIO when the slave closes. */
+			ttydisconnect();
+			return 0;
+		}
 		die("couldn't read from shell: %s\n", strerror(errno));
 	default:
 		buflen += twrite_aborted ? 0 : ret;
@@ -968,7 +1018,7 @@ ttywriteraw(const char *s, size_t n)
 	 * dance.
 	 * FIXME: Migrate the world to Plan 9.
 	 */
-	while (n > 0) {
+	while (n > 0 && cmdfd >= 0) {
 		if (retries_left-- <= 0)
 			goto too_many_retries;
 
@@ -1012,6 +1062,10 @@ ttywriteraw(const char *s, size_t n)
 	return;
 
 write_error:
+	if (errno == EIO && pid > 0) {
+		ttydisconnect();
+		return;
+	}
 	die("write error on tty: %s\n", strerror(errno));
 too_many_retries:
 	fprintf(stderr, "Could not write %zu bytes to tty\n", n);
@@ -1029,7 +1083,7 @@ ttyresize(int tw, int th)
 	w.ws_col = term.col;
 	w.ws_xpixel = tw;
 	w.ws_ypixel = th;
-	if (ioctl(cmdfd, TIOCSWINSZ, &w) < 0)
+	if (cmdfd >= 0 && ioctl(cmdfd, TIOCSWINSZ, &w) < 0)
 		fprintf(stderr, "Couldn't set window size: %s\n", strerror(errno));
 }
 
@@ -1116,7 +1170,7 @@ treset(void)
 			  .decor = DECOR_DEFAULT_COLOR};
 
 	memset(term.tabs, 0, term.col * sizeof(*term.tabs));
-	for (i = tabspaces; i < term.col; i += tabspaces)
+	for (i = config.startup.tabspaces; i < term.col; i += config.startup.tabspaces)
 		term.tabs[i] = 1;
 	term.top = 0;
 	term.bot = term.row - 1;
@@ -1851,13 +1905,13 @@ tsetmode(int priv, int set, const int *args, int narg)
 				xsetmode(set, MODE_8BIT);
 				break;
 			case 1049: /* swap screen & set/restore cursor as xterm */
-				if (!allowaltscreen)
+				if (!config.startup.allowaltscreen)
 					break;
 				tcursor((set) ? CURSOR_SAVE : CURSOR_LOAD);
 				/* FALLTHROUGH */
 			case 47: /* swap screen */
 			case 1047:
-				if (!allowaltscreen)
+				if (!config.startup.allowaltscreen)
 					break;
 				alt = IS_SET(MODE_ALTSCREEN);
 				if (alt) {
@@ -1874,6 +1928,8 @@ tsetmode(int priv, int set, const int *args, int narg)
 				break;
 			case 2004: /* 2004: bracketed paste mode */
 				xsetmode(set, MODE_BRCKTPASTE);
+				break;
+			case 2031: /* Color scheme notifications (ignored) */
 				break;
 			/* Not implemented mouse modes. See comments there. */
 			case 1001: /* mouse highlight mode; can hang the
@@ -1964,7 +2020,7 @@ csihandle(void)
 		break;
 	case 'c': /* DA -- Device Attributes */
 		if (csiescseq.arg[0] == 0)
-			ttywrite(vtiden, strlen(vtiden), 0);
+			ttywrite(VT_IDENT, sizeof(VT_IDENT) - 1, 0);
 		break;
 	case 'b': /* REP -- if last char is printable print it <n> more times */
 		LIMIT(csiescseq.arg[0], 1, 65535);
@@ -2104,6 +2160,10 @@ csihandle(void)
 			               term.c.y+1, term.c.x+1);
 			ttywrite(buf, len, 0);
 			break;
+		case 996: /* Color scheme query (ignored) */
+			if (!csiescseq.priv)
+				goto unknown;
+			break;
 		default:
 			goto unknown;
 		}
@@ -2121,9 +2181,16 @@ csihandle(void)
 	case 's': /* DECSC -- Save cursor position (ANSI.SYS) */
 		tcursor(CURSOR_SAVE);
 		break;
+	case '$': /* DECRQM -- Request Mode */
+		if (csiescseq.mode[1] != 'p' || csiescseq.narg != 1)
+			goto unknown;
+		/* Mode reports are unsupported. */
+		break;
 	case 'u': /* DECRC -- Restore cursor position (ANSI.SYS) */
 		if (csiescseq.priv) {
-			goto unknown;
+			/* Kitty keyboard protocol query. Keep legacy key reporting. */
+			if (csiescseq.len != 2)
+				goto unknown;
 		} else {
 			tcursor(CURSOR_LOAD);
 		}
@@ -2140,6 +2207,15 @@ csihandle(void)
 		break;
 	case '>':
 		switch (csiescseq.mode[1]) {
+		case '4': /* XTMODKEYS -- modifyOtherKeys enable/disable */
+			if (strcmp(csiescseq.buf, ">4;2m") && strcmp(csiescseq.buf, ">4;0m"))
+				goto unknown;
+			break;
+		case '0':
+		case 'c': /* Secondary Device Attributes (ignored) */
+			if (strcmp(csiescseq.buf, ">c") && strcmp(csiescseq.buf, ">0c"))
+				goto unknown;
+			break;
 		case 'q': /* XTVERSION -- Print terminal name and version */
 			len = snprintf(buf, sizeof(buf),
 				       "\033P>|st-graphics(%s)\033\\", VERSION);
@@ -2261,8 +2337,12 @@ strhandle(void)
 			if (narg > 1)
 				xsettitle(strescseq.args[1]);
 			return;
+		case 9: /* OSC 9;4 -- Progress indicator (ignored) */
+			if (BETWEEN(narg, 3, 4) && !strcmp(strescseq.args[1], "4"))
+				return;
+			break;
 		case 52:
-			if (narg > 2 && allowwindowops) {
+			if (narg > 2 && config.allowwindowops) {
 				dec = base64dec(strescseq.args[2]);
 				if (dec) {
 					xsetsel(dec);
@@ -2289,6 +2369,14 @@ strhandle(void)
 			} else {
 				tfulldirt();
 			}
+			return;
+		case 112: /* Reset text cursor color */
+			if (narg != 1)
+				break;
+			if (xsetcolorname(defaultcs, NULL))
+				fprintf(stderr, "erresc: failed to reset cursor color\n");
+			else
+				tfulldirt();
 			return;
 		case 4: /* color set */
 			if (narg < 3)
@@ -2341,6 +2429,12 @@ strhandle(void)
 		}
 		return;
 	case 'P': /* DCS -- Device Control String */
+		/* Synchronized updates are recognized after the DCS terminator. */
+		if (strescseq.len == 3 && !memcmp(strescseq.buf, "=1s", 3))
+			tsync_begin();
+		else if (strescseq.len == 3 && !memcmp(strescseq.buf, "=2s", 3))
+			tsync_end();
+		return;
 	case '^': /* PM -- Privacy Message */
 		return;
 	}
@@ -2410,7 +2504,7 @@ strreset(void)
 void
 sendbreak(const Arg *arg)
 {
-	if (tcsendbreak(cmdfd, 0))
+	if (cmdfd >= 0 && tcsendbreak(cmdfd, 0))
 		perror("Error sending break");
 }
 
@@ -2633,7 +2727,7 @@ tcontrolcode(uchar ascii)
 	case 0x99:   /* TODO: SGCI */
 		break;
 	case 0x9a:   /* DECID -- Identify Terminal */
-		ttywrite(vtiden, strlen(vtiden), 0);
+		ttywrite(VT_IDENT, sizeof(VT_IDENT) - 1, 0);
 		break;
 	case 0x9b:   /* TODO: CSI */
 	case 0x9c:   /* TODO: ST */
@@ -2667,12 +2761,6 @@ eschandle(uchar ascii)
 		term.esc |= ESC_UTF8;
 		return 0;
 	case 'P': /* DCS -- Device Control String */
-		/* https://gitlab.com/gnachman/iterm2/-/wikis/synchronized-updates-spec */
-		if (strstr(strescseq.buf, "=1s") == strescseq.buf)
-			tsync_begin();  /* BSU */
-		else if (strstr(strescseq.buf, "=2s") == strescseq.buf)
-			tsync_end();  /* ESU */
-		return 0;
 	case '_': /* APC -- Application Program Command */
 	case '^': /* PM -- Privacy Message */
 	case ']': /* OSC -- Operating System Command */
@@ -2711,7 +2799,7 @@ eschandle(uchar ascii)
 		}
 		break;
 	case 'Z': /* DECID -- Identify Terminal */
-		ttywrite(vtiden, strlen(vtiden), 0);
+		ttywrite(VT_IDENT, sizeof(VT_IDENT) - 1, 0);
 		break;
 	case 'c': /* RIS -- Reset to initial state */
 		treset();
@@ -3058,7 +3146,7 @@ tresize(int col, int row)
 		memset(bp, 0, sizeof(*term.tabs) * (col - term.col));
 		while (--bp > term.tabs && !*bp)
 			/* nothing */ ;
-		for (bp += tabspaces; bp < term.tabs + col; bp += tabspaces)
+		for (bp += config.startup.tabspaces; bp < term.tabs + col; bp += config.startup.tabspaces)
 			*bp = 1;
 	}
 

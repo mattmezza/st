@@ -58,6 +58,7 @@
 #include "khash.h"
 #include "kvec.h"
 
+#include "config.h"
 #include "st.h"
 #include "graphics.h"
 
@@ -407,15 +408,7 @@ char graphics_display_images = 1;
 GraphicsCommandResult graphics_command_result = {0};
 int graphics_next_redraw_delay = INT_MAX;
 
-// Defined in config.h
-extern const char graphics_cache_dir_template[];
-extern unsigned graphics_max_single_image_file_size;
-extern unsigned graphics_total_file_cache_size;
-extern unsigned graphics_max_single_image_ram_size;
-extern unsigned graphics_max_total_ram_size;
-extern unsigned graphics_max_total_placements;
-extern double graphics_excess_tolerance_ratio;
-extern unsigned graphics_animation_min_delay;
+static const char graphics_cache_dir_template[] = "/tmp/st-images-XXXXXX";
 
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -1295,7 +1288,7 @@ gr_get_unloadable_objects_sorted_by_score(Milliseconds now) {
 
 /// Returns the limit adjusted by the excess tolerance ratio.
 static inline unsigned apply_tolerance(unsigned limit) {
-	return limit + (unsigned)(limit * graphics_excess_tolerance_ratio);
+	return limit + (unsigned)(limit * config.startup.excess_tolerance);
 }
 
 /// Checks RAM and disk cache limits and deletes/unloads some images.
@@ -1309,23 +1302,23 @@ static void gr_check_limits() {
 	int placements_begin = 0;
 	char changed = 0;
 	// First reduce the number of images if there are too many.
-	if (kh_size(images) > apply_tolerance(graphics_max_total_placements)) {
+	if (kh_size(images) > apply_tolerance(config.startup.placement_limit)) {
 		GR_LOG("Too many images: %d\n", kh_size(images));
 		changed = 1;
 		images_sorted = gr_get_images_sorted_by_atime();
 		int to_delete = kv_size(images_sorted) -
-				graphics_max_total_placements;
+				config.startup.placement_limit;
 		for (; images_begin < to_delete; images_begin++)
 			gr_delete_image(images_sorted.a[images_begin]);
 	}
 	// Then reduce the number of placements if there are too many.
 	if (total_placement_count >
-	    apply_tolerance(graphics_max_total_placements)) {
+	    apply_tolerance(config.startup.placement_limit)) {
 		GR_LOG("Too many placements: %d\n", total_placement_count);
 		changed = 1;
 		placements_sorted = gr_get_placements_sorted_by_atime();
 		int to_delete = kv_size(placements_sorted) -
-				graphics_max_total_placements;
+				config.startup.placement_limit;
 		for (; placements_begin < to_delete; placements_begin++) {
 			ImagePlacement *placement =
 				placements_sorted.a[placements_begin];
@@ -1337,25 +1330,25 @@ static void gr_check_limits() {
 	// Then reduce the size of the image file cache. The files correspond to
 	// image frames.
 	if (images_disk_size >
-	    apply_tolerance(graphics_total_file_cache_size)) {
+	    apply_tolerance(config.startup.image_disk_limit)) {
 		GR_LOG("Too big disk cache: %ld KiB\n",
 		       images_disk_size / 1024);
 		changed = 1;
 		frames_sorted = gr_get_frames_sorted_by_atime();
 		for (int i = 0; i < kv_size(frames_sorted); i++) {
-			if (images_disk_size <= graphics_total_file_cache_size)
+			if (images_disk_size <= config.startup.image_disk_limit)
 				break;
 			gr_delete_imagefile(kv_A(frames_sorted, i));
 		}
 	}
 	// Then unload images from RAM.
-	if (images_ram_size > apply_tolerance(graphics_max_total_ram_size)) {
+	if (images_ram_size > apply_tolerance(config.startup.total_ram_limit)) {
 		changed = 1;
 		int frames_begin = 0;
 		GR_LOG("Too much ram: %ld KiB\n", images_ram_size / 1024);
 		objects_sorted = gr_get_unloadable_objects_sorted_by_score(now);
 		for (int i = 0; i < kv_size(objects_sorted); i++) {
-			if (images_ram_size <= graphics_max_total_ram_size)
+			if (images_ram_size <= config.startup.total_ram_limit)
 				break;
 			gr_unload_object(&kv_A(objects_sorted, i));
 		}
@@ -1537,11 +1530,11 @@ static int gr_load_raw_pixel_data_compressed(DATA32 *data, FILE *file,
 static Imlib_Image gr_load_raw_pixel_data(ImageFrame *frame,
 					  const char *filename) {
 	size_t total_pixels = frame->data_pix_width * frame->data_pix_height;
-	if (total_pixels * 4 > graphics_max_single_image_ram_size) {
+	if (total_pixels * 4 > config.startup.image_ram_limit) {
 		fprintf(stderr,
 			"error: image %u frame %u is too big too load: %zu > %u\n",
 			frame->image->image_id, frame->index, total_pixels * 4,
-			graphics_max_single_image_ram_size);
+			config.startup.image_ram_limit);
 		return NULL;
 	}
 
@@ -1804,12 +1797,12 @@ Pixmap gr_load_pixmap(ImagePlacement *placement, int frameidx, int cw, int ch) {
 	// appropriately, upload to the X server, and then delete immediately.
 	int scaled_w = (int)placement->cols * cw;
 	int scaled_h = (int)placement->rows * ch;
-	if (scaled_w * scaled_h * 4 > graphics_max_single_image_ram_size) {
+	if (scaled_w * scaled_h * 4 > config.startup.image_ram_limit) {
 		fprintf(stderr,
 			"error: placement %u/%u would be too big to load: %d x "
 			"%d x 4 > %u\n",
 			img->image_id, placement->placement_id, scaled_w,
-			scaled_h, graphics_max_single_image_ram_size);
+			scaled_h, config.startup.image_ram_limit);
 		return 0;
 	}
 	Imlib_Image scaled_image = imlib_create_image(scaled_w, scaled_h);
@@ -1958,7 +1951,7 @@ static int gr_create_cache_dir() {
 			sanitized_filename(cache_dir));
 		return 0;
 	}
-	fprintf(stderr, "Graphics cache directory: %s\n", cache_dir);
+	GR_LOG("Graphics cache directory: %s\n", cache_dir);
 	return 1;
 }
 
@@ -2543,7 +2536,7 @@ void gr_finish_drawing(Drawable buf) {
 	for (int row = 0; row < kv_size(next_redraw_times); ++row) {
 		Milliseconds row_next_redraw = kv_A(next_redraw_times, row);
 		if (row_next_redraw > 0) {
-			int delay = MAX(graphics_animation_min_delay,
+			int delay = MAX(config.startup.animation_min_delay,
 					row_next_redraw - drawing_end_time);
 			graphics_next_redraw_delay =
 				MIN(graphics_next_redraw_delay, delay);
@@ -2919,7 +2912,7 @@ static void gr_reportuploaderror(ImageFrame *frame) {
 			frame,
 			"EFBIG: the size of the uploaded image exceeded "
 			"the image size limit %u",
-			graphics_max_single_image_file_size);
+			config.startup.image_file_limit);
 		break;
 	case ERROR_UNEXPECTED_SIZE:
 		gr_reporterror_frame(frame,
@@ -3030,8 +3023,8 @@ static void gr_append_data(ImageFrame *frame, const char *payload, int more) {
 
 	// Do not append this data if the image exceeds the size limit.
 	if (frame->disk_size + data_size >
-		    graphics_max_single_image_file_size ||
-	    frame->expected_size > graphics_max_single_image_file_size) {
+		    config.startup.image_file_limit ||
+	    frame->expected_size > config.startup.image_file_limit) {
 		free(data);
 		gr_delete_imagefile(frame);
 		frame->uploading_failure = ERROR_OVER_SIZE_LIMIT;
@@ -3227,7 +3220,7 @@ static ImageFrame *gr_handle_transmit_command(GraphicsCommand *cmd) {
 			stat_error = "Not a regular file";
 		else if (st.st_size == 0)
 			stat_error = "The size of the file is zero";
-		else if (st.st_size > graphics_max_single_image_file_size)
+		else if (st.st_size > config.startup.image_file_limit)
 			stat_error = "The file is too large";
 		if (stat_error) {
 			gr_reporterror_cmd(cmd,
@@ -3331,7 +3324,7 @@ static ImageFrame *gr_handle_transmit_command(GraphicsCommand *cmd) {
 			return frame;
 		}
 		// Check the data size limit.
-		if (frame->expected_size > graphics_max_single_image_file_size) {
+		if (frame->expected_size > config.startup.image_file_limit) {
 			frame->uploading_failure = ERROR_OVER_SIZE_LIMIT;
 			gr_reportuploaderror(frame);
 			return frame;

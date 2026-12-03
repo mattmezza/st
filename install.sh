@@ -63,6 +63,10 @@ install -d "$prefix/bin" "$data_home/applications" "$prefix/share/man/man1" "$te
 install -m 755 unpack/bin/st "$prefix/bin/st"
 install -m 644 unpack/share/applications/st.desktop "$data_home/applications/st.desktop"
 install -m 644 unpack/share/man/man1/st.1 "$prefix/share/man/man1/st.1"
+if [ -f unpack/share/st/config.ini ]; then
+    install -d "$data_home/st"
+    install -m 644 unpack/share/st/config.ini "$data_home/st/config.ini"
+fi
 for entry in unpack/terminfo/*/*; do
     relative=${entry#unpack/terminfo/}
     install -d "$terminfo/${relative%/*}"
