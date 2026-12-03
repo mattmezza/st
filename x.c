@@ -12,6 +12,7 @@
 #include <libgen.h>
 #include <X11/Xatom.h>
 #include <X11/Xlib.h>
+#include <X11/Xproto.h>
 #include <X11/cursorfont.h>
 #include <X11/keysym.h>
 #include <X11/Xft/Xft.h>
@@ -21,6 +22,7 @@
 char *argv0;
 #include "arg.h"
 #include "config.h"
+#include "links.h"
 #include "st.h"
 #include "win.h"
 #include "graphics.h"
@@ -295,6 +297,15 @@ static char *opt_title = NULL;
 
 static uint buttons; /* bit field of pressed buttons */
 static int cursorblinks = 0;
+static XErrorHandler xerrorxlib;
+static struct {
+	enum LinkType type;
+	int col, row, x, y;
+	enum LinkGesture gesture;
+	char target[LINK_SIZE];
+	int pending;
+	XEvent event;
+} linkpress;
 
 static Cursor cursor;
 
@@ -578,22 +589,57 @@ mouseaction(XEvent *e, uint release)
 	return 0;
 }
 
+static int
+linkgesture(const XButtonEvent *event)
+{
+	uint state = event->state & ~(Button1Mask | LockMask | ignoremod);
+
+	if (IS_SET(MODE_MOUSE))
+		state &= ~forcemousemod;
+	if (state == 0)
+		return LINK_CLICK;
+	if (state == Mod1Mask)
+		return LINK_ALT_CLICK;
+	return -1;
+}
+
+static int
+linkgrid(const XButtonEvent *event)
+{
+	return BETWEEN(event->x - win.hborderpx, 0, win.tw - 1) &&
+	       BETWEEN(event->y - win.vborderpx, 0, win.th - 1);
+}
+
+static void
+reportlinkpress(void)
+{
+	if (!linkpress.pending)
+		return;
+	linkpress.pending = 0;
+	linkpress.type = NO_LINK;
+	if (IS_SET(MODE_MOUSE))
+		mousereport(&linkpress.event);
+}
+
 void
 bpress(XEvent *e)
 {
 	int btn = e->xbutton.button;
+	int report = IS_SET(MODE_MOUSE) && !(e->xbutton.state & forcemousemod);
 	struct timespec now;
 	int snap;
 
+	reportlinkpress();
+	linkpress.type = NO_LINK;
 	if (1 <= btn && btn <= 11)
 		buttons |= 1 << (btn-1);
 
-	if (IS_SET(MODE_MOUSE) && !(e->xbutton.state & forcemousemod)) {
+	if (report && btn != Button1) {
 		mousereport(e);
 		return;
 	}
 
-	if (mouseaction(e, 0))
+	if (!report && mouseaction(e, 0))
 		return;
 
 	if (btn == Button1) {
@@ -612,7 +658,31 @@ bpress(XEvent *e)
 		xsel.tclick2 = xsel.tclick1;
 		xsel.tclick1 = now;
 
-		selstart(evcol(e), evrow(e), snap);
+		int col = evcol(e), row = evrow(e);
+		int gesture = linkgesture(&e->xbutton);
+
+		if (gesture >= 0 && configlinkenabled(gesture) && linkgrid(&e->xbutton) &&
+		    (!snap || col != linkpress.col || row != linkpress.row ||
+		     gesture != (int)linkpress.gesture)) {
+			linkpress.type = tgetlink(col, row, linkpress.target);
+			if (linkpress.type != NO_LINK &&
+			    !*configlink(gesture, linkpress.type == WEB_LINK, linkpress.target))
+				linkpress.type = NO_LINK;
+			linkpress.gesture = gesture;
+			linkpress.x = e->xbutton.x;
+			linkpress.y = e->xbutton.y;
+		}
+		linkpress.col = col;
+		linkpress.row = row;
+		if (!report) {
+			selstart(col, row, snap);
+		} else if (linkpress.type != NO_LINK) {
+			/* Keep the press until release or until a drag needs it. */
+			linkpress.event = *e;
+			linkpress.pending = 1;
+		} else {
+			mousereport(e);
+		}
 	}
 }
 
@@ -823,6 +893,16 @@ selclear_(XEvent *e)
 	selclear();
 }
 
+static int
+xerror(Display *display, XErrorEvent *event)
+{
+	/* A selection or drag-and-drop client can destroy its window before we reply. */
+	if (event->error_code == BadWindow && event->resourceid != xw.win &&
+	    (event->request_code == X_ChangeProperty || event->request_code == X_SendEvent))
+		return 0;
+	return xerrorxlib(display, event);
+}
+
 void
 selrequest(XEvent *e)
 {
@@ -901,6 +981,28 @@ xsetsel(char *str)
 	setsel(str, CurrentTime);
 }
 
+static int
+releaselink(XEvent *e)
+{
+	char target[LINK_SIZE], file[LINK_SIZE];
+	const char *command;
+	int web = linkpress.type == WEB_LINK;
+
+	if (linkpress.type == NO_LINK || !linkgrid(&e->xbutton) ||
+	    linkgesture(&e->xbutton) != (int)linkpress.gesture ||
+	    evcol(e) != linkpress.col || evrow(e) != linkpress.row ||
+	    tgetlink(linkpress.col, linkpress.row, target) != linkpress.type ||
+	    strcmp(target, linkpress.target))
+		return 0;
+	command = configlink(linkpress.gesture, web, target);
+	if (!*command || (!web && !linkfilepath(file, target, tcgetpgrp(ttyfd()))))
+		return 0;
+	linkpress.type = NO_LINK;
+	selclear();
+	ttyopenlink(command, web ? target : file, XConnectionNumber(xw.dpy));
+	return 1;
+}
+
 void
 brelease(XEvent *e)
 {
@@ -909,20 +1011,45 @@ brelease(XEvent *e)
 	if (1 <= btn && btn <= 11)
 		buttons &= ~(1 << (btn-1));
 
+	if (btn == Button1 && linkpress.pending) {
+		if (releaselink(e)) {
+			linkpress.pending = 0;
+		} else {
+			reportlinkpress();
+			if (IS_SET(MODE_MOUSE))
+				mousereport(e);
+		}
+		return;
+	}
+	reportlinkpress();
+
 	if (IS_SET(MODE_MOUSE) && !(e->xbutton.state & forcemousemod)) {
+		linkpress.type = NO_LINK;
 		mousereport(e);
 		return;
 	}
 
 	if (mouseaction(e, 1))
 		return;
-	if (btn == Button1)
-		mousesel(e, 1);
+	if (btn == Button1) {
+		if (!releaselink(e))
+			mousesel(e, 1);
+		linkpress.type = NO_LINK;
+	}
 }
 
 void
 bmotion(XEvent *e)
 {
+	if (linkpress.type != NO_LINK &&
+	    (abs(e->xmotion.x - linkpress.x) > 4 || abs(e->xmotion.y - linkpress.y) > 4 ||
+	     evcol(e) != linkpress.col || evrow(e) != linkpress.row)) {
+		reportlinkpress();
+		linkpress.type = NO_LINK;
+	} else if (linkpress.pending) {
+		return;
+	}
+
 	if (IS_SET(MODE_MOUSE) && !(e->xbutton.state & forcemousemod)) {
 		mousereport(e);
 		return;
@@ -1377,6 +1504,7 @@ xinit(void)
 
 	if (!(xw.dpy = XOpenDisplay(NULL)))
 		die("can't open display\n");
+	xerrorxlib = XSetErrorHandler(xerror);
 	xw.scr = XDefaultScreen(xw.dpy);
     xw.vis = XDefaultVisual(xw.dpy, xw.scr);
 
@@ -2450,6 +2578,14 @@ kmap(KeySym k, uint state)
 	return NULL;
 }
 
+static void
+xquit(void)
+{
+	ttyhangup();
+	gr_deinit();
+	exit(0);
+}
+
 void
 kpress(XEvent *ev)
 {
@@ -2472,6 +2608,9 @@ kpress(XEvent *ev)
 		len = XLookupString(e, buf, sizeof buf, &ksym, NULL);
 	}
 	/* 1. shortcuts */
+	if (config.quitonctrlw && (ksym == XK_w || ksym == XK_W) &&
+	    match(ControlMask, e->state & ~LockMask))
+		xquit();
 	for (bp = shortcuts; bp < shortcuts + LEN(shortcuts); bp++) {
 		if (ksym == bp->keysym && match(bp->mod, e->state)) {
 			bp->func(&(bp->arg));
@@ -2518,9 +2657,7 @@ cmessage(XEvent *e)
 			win.mode &= ~MODE_FOCUSED;
 		}
 	} else if (e->xclient.data.l[0] == xw.wmdeletewin) {
-		ttyhangup();
-		gr_deinit();
-		exit(0);
+		xquit();
 	} else if (e->xclient.message_type == xw.XdndEnter) {
 		xw.XdndSourceWin = e->xclient.data.l[0];
 		xw.XdndSourceVersion = e->xclient.data.l[1] >> 24;

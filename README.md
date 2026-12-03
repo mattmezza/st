@@ -54,7 +54,7 @@ foreground=#fafafe
 padding=12
 ```
 
-Open windows pick up changes to appearance, selection, and timing within about
+Open windows pick up changes to appearance, selection, link actions, and timing within about
 half a second. This works with editor saves that replace the file and with
 symlinked dotfiles. A bad edit leaves the active settings in use and reports an
 error on stderr. Removing the INI restores the fallback settings. The initial
@@ -79,10 +79,59 @@ pkill -USR1 -x st
 | Scroll history | **Shift+Page Up/Down**, mouse wheel on the primary screen |
 | Copy or paste the clipboard | **Ctrl+Shift+C/V** |
 | Paste the primary selection | **Shift+Insert**, **Ctrl+Shift+Y**, or middle click |
+| Close the st window | **Ctrl+W** |
+
+Set `quit-on-ctrl-w=false` in `[terminal]` to send **Ctrl+W** to the shell or
+application. Running windows pick up this setting automatically.
+
+### Open links
+
+Set a `click` or `alt-click` command to enable that gesture. `st` recognizes
+printed HTTP(S) URLs, OSC 8 hyperlink labels, and paths to existing local
+files. Click or **Alt+click** opens a configured link even with `mouse on` in
+tmux. Drags go to the application when mouse reporting is active. Hold **Shift**
+to select text directly in st. tmux 3.8 and later can forward OSC 8 labels
+using the `Hls` capability in the updated [st.info](st.info).
+
+```ini
+[links]
+click=exec xdg-open "$1"
+
+[links.web]
+click=exec helium-browser --user-data-dir="$HOME/.config/chromium-personal" "$1"
+alt-click=exec helium-browser --user-data-dir="$HOME/.config/chromium-work" "$1"
+
+[links.file.txt]
+click=exec st -e nvim -- "$1"
+alt-click=exec st -e nvim -R -- "$1"
+```
+
+Each command runs asynchronously through `/bin/sh`. Use `"$1"` to pass the
+URL or absolute file path as one argument. For files, the longest matching
+extension wins, ignoring case. Each gesture falls back independently to
+`[links.file]` for files or `[links.web]` for HTTP(S), then to `[links]`.
+A blank value disables that gesture for its section.
+
+Use absolute paths or local `file://` URLs in tmux. A local `file://` URL can
+include percent-encoded spaces, such as `file:///home/me/my%20notes.txt`.
+On Linux, relative paths in a direct shell use the current foreground
+process's working directory, which may differ from the directory that printed
+an earlier line of scrollback. `~/` expands to your home directory.
 
 The keyboard and mouse bindings are in [keymap.h](keymap.h). The Kitty graphics
 build handles raw pixels and formats including PNG, JPEG, GIF, and WebP. Try
 `sh icat-mini.sh image.png` inside st.
+
+st sets `TERM=st-256color`, whose terminfo entry advertises RGB color and OSC 52
+clipboard support. Set `default-terminal` to `tmux-256color` in tmux so new panes
+advertise tmux's capabilities. Let shells inherit `TERM` from the terminal or
+multiplexer that starts them.
+
+Inside tmux 3.3 or later, add `set -g allow-passthrough on` to your tmux
+configuration so image uploads reach st. Image placeholders use 24-bit color
+to preserve the image ID. If you start tmux in st with `TERM=xterm-256color`,
+add `set -as terminal-features ',xterm-256color:RGB'` and reattach the client
+after reloading the tmux configuration.
 
 ## Desktop integration
 
@@ -98,8 +147,8 @@ by [Undocked](https://github.com/mattmezza/undocked),
 See the [patch inventory](PATCHES.md) for the status of all 16 bundled diffs and
 the inherited graphics changes. See [LICENSE](LICENSE) for credits and terms.
 
-Run `make check` with Python 3, Xvfb, xauth, xrdb, and an installed monospace font.
-The checks exercise live reload, rollback, option precedence, and Xresources
+Run `make check` with Python 3, Xvfb, xauth, xrdb, xdotool, and an installed monospace font.
+The checks exercise link gestures, live reload, rollback, option precedence, and Xresources
 fallback in a running terminal. They also cover the capability query that
 could crash st when Neovim first opened with `TERM=st-256color`.
 

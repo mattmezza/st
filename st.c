@@ -18,6 +18,7 @@
 #include <wchar.h>
 
 #include "config.h"
+#include "links.h"
 #include "st.h"
 #include "win.h"
 #include "graphics.h"
@@ -249,6 +250,13 @@ static int iofd = 1;
 static int cmdfd = -1;
 static pid_t pid;
 static volatile sig_atomic_t childchanged;
+
+/* Keep the most recent targets bounded. IDs never resolve to a reused slot. */
+static struct {
+	uint32_t id;
+	char *uri;
+} hyperlinks[1024];
+static uint32_t lastlink;
 
 static const uchar utfbyte[UTF_SIZ + 1] = {0x80,    0, 0xC0, 0xE0, 0xF0};
 static const uchar utfmask[UTF_SIZ + 1] = {0xC0, 0x80, 0xE0, 0xF0, 0xF8};
@@ -782,24 +790,22 @@ ttyreap(void)
 	int stat;
 	pid_t p;
 
-	if (pid <= 0)
-		return;
-
-	do {
-		p = waitpid(pid, &stat, WNOHANG);
-	} while (p < 0 && errno == EINTR);
-	if (!p)
-		return;
-	if (p < 0)
-		die("waiting for pid %ld failed: %s\n", (long)pid, strerror(errno));
-
-	if (WIFSIGNALED(stat))
-		die("child terminated due to signal %d\n", WTERMSIG(stat));
-	if (!WIFEXITED(stat))
-		return;
-	if (WEXITSTATUS(stat))
-		die("child exited with status %d\n", WEXITSTATUS(stat));
-	exit(0);
+	for (;;) {
+		p = waitpid(-1, &stat, WNOHANG);
+		if (p < 0 && errno == EINTR)
+			continue;
+		if (p <= 0)
+			return;
+		if (p != pid)
+			continue;
+		if (WIFSIGNALED(stat))
+			die("child terminated due to signal %d\n", WTERMSIG(stat));
+		if (WIFEXITED(stat)) {
+			if (WEXITSTATUS(stat))
+				die("child exited with status %d\n", WEXITSTATUS(stat));
+			exit(0);
+		}
+	}
 }
 
 void
@@ -841,6 +847,10 @@ ttynew(const char *line, char *cmd, const char *out, char **args)
 	struct sigaction action = { .sa_handler = sigchld, .sa_flags = SA_NOCLDSTOP | SA_RESTART };
 	int m, s;
 
+	sigemptyset(&action.sa_mask);
+	if (sigaction(SIGCHLD, &action, NULL) < 0)
+		die("couldn't watch child processes: %s\n", strerror(errno));
+
 	if (out) {
 		term.mode |= MODE_PRINT;
 		iofd = (!strcmp(out, "-")) ?
@@ -863,10 +873,6 @@ ttynew(const char *line, char *cmd, const char *out, char **args)
 	/* seems to work fine on linux, openbsd and freebsd */
 	if (openpty(&m, &s, NULL, NULL, NULL) < 0)
 		die("openpty failed: %s\n", strerror(errno));
-
-	sigemptyset(&action.sa_mask);
-	if (sigaction(SIGCHLD, &action, NULL) < 0)
-		die("couldn't watch shell process: %s\n", strerror(errno));
 
 	switch (pid = fork()) {
 	case -1:
@@ -891,13 +897,43 @@ ttynew(const char *line, char *cmd, const char *out, char **args)
 		break;
 	default:
 #ifdef __OpenBSD__
-		if (pledge("stdio rpath tty proc", NULL) == -1)
+		if (pledge("stdio rpath tty proc exec", NULL) == -1)
 			die("pledge\n");
 #endif
 		close(s);
 		cmdfd = m;
 		break;
 	}
+}
+
+void
+ttyopenlink(const char *command, const char *target, int xfd)
+{
+	int fd;
+
+	switch (fork()) {
+	case -1:
+		perror("st: launching link handler");
+		return;
+	case 0:
+		break;
+	default:
+		return;
+	}
+	close(xfd);
+	if (cmdfd >= 0)
+		close(cmdfd);
+	if (iofd > STDERR_FILENO)
+		close(iofd);
+	if (setsid() < 0 || (fd = open("/dev/null", O_RDONLY)) < 0)
+		_exit(1);
+	if (dup2(fd, STDIN_FILENO) < 0)
+		_exit(1);
+	if (fd != STDIN_FILENO)
+		close(fd);
+	execl("/bin/sh", "sh", "-c", command, "st-link", target, (char *)NULL);
+	perror("st: launching link handler");
+	_exit(1);
 }
 
 int
@@ -1091,7 +1127,8 @@ void
 ttyhangup(void)
 {
 	/* Send SIGHUP to shell */
-	kill(pid, SIGHUP);
+	if (pid > 0)
+		kill(pid, SIGHUP);
 }
 
 int
@@ -1443,10 +1480,12 @@ tsetchar(Rune u, const Glyph *attr, int x, int y)
 		if (x+1 < term.col) {
 			line[x+1].u = ' ';
 			line[x+1].mode &= ~ATTR_WDUMMY;
+			line[x+1].link = 0;
 		}
 	} else if (line[x].mode & ATTR_WDUMMY) {
 		line[x-1].u = ' ';
 		line[x-1].mode &= ~ATTR_WIDE;
+		line[x-1].link = 0;
 	}
 
 	if (u == ' ' && line[x].mode & ATTR_IMAGE &&
@@ -1500,6 +1539,7 @@ tclearregion(int x1, int y1, int x2, int y2)
 			gp->decor = term.c.attr.decor;
 			gp->mode = 0;
 			gp->u = ' ';
+			gp->link = 0;
 		}
 		L = (L + 1) % TSCREEN.size;
 	}
@@ -1542,6 +1582,7 @@ void tcreateimgplaceholder(uint32_t image_id, uint32_t placement_id, int cols,
 			}
 			gp->mode = ATTR_IMAGE;
 			gp->u = 0;
+			gp->link = 0;
 			tsetimgrow(gp, row + 1);
 			tsetimgcol(gp, col + 1);
 			tsetimgid(gp, image_id);
@@ -2305,6 +2346,30 @@ osc_color_response(int num, int index, int is_osc4)
 	}
 }
 
+static void
+osc8(char *parameters)
+{
+	char *uri = strchr(parameters, ';');
+	size_t slot = lastlink % LEN(hyperlinks);
+
+	term.c.attr.link = 0;
+	if (!uri || !*++uri || strlen(uri) >= LINK_SIZE || linkuri(uri) == NO_LINK)
+		return;
+	for (const unsigned char *p = (const unsigned char *)uri; *p; p++)
+		if (*p <= ' ' || *p == 0x7f)
+			return;
+	if (lastlink && !strcmp(hyperlinks[slot].uri, uri)) {
+		term.c.attr.link = lastlink;
+		return;
+	}
+	if (lastlink == UINT32_MAX)
+		return;
+	slot = ++lastlink % LEN(hyperlinks);
+	free(hyperlinks[slot].uri);
+	hyperlinks[slot].id = term.c.attr.link = lastlink;
+	hyperlinks[slot].uri = xstrdup(uri);
+}
+
 void
 strhandle(void)
 {
@@ -2317,6 +2382,12 @@ strhandle(void)
 	};
 
 	term.esc &= ~(ESC_STR_END|ESC_STR);
+	/* OSC 8 URIs can contain semicolons after the parameter separator. */
+	if (strescseq.type == ']' && strescseq.len >= 2 && !memcmp(strescseq.buf, "8;", 2)) {
+		strescseq.buf[strescseq.len] = '\0';
+		osc8(strescseq.buf + 2);
+		return;
+	}
 	strparse();
 	par = (narg = strescseq.narg) ? atoi(strescseq.args[0]) : 0;
 
@@ -3004,9 +3075,11 @@ check_control_code:
 			if (gp[1].mode == ATTR_WIDE && term.c.x+2 < term.col) {
 				gp[2].u = ' ';
 				gp[2].mode &= ~ATTR_WDUMMY;
+				gp[2].link = 0;
 			}
 			gp[1].u = '\0';
 			gp[1].mode = ATTR_WDUMMY;
+			gp[1].link = gp->link;
 		}
 	}
 	if (term.c.x+width < term.col) {
@@ -3066,6 +3139,7 @@ clearline(Line line, Glyph g, int x, int xend)
 	int i;
 	g.mode = 0;
 	g.u = ' ';
+	g.link = 0;
 	for (i = x; i < xend; ++i) {
 		line[i] = g;
 	}
@@ -3225,4 +3299,78 @@ Glyph
 getglyphat(int col, int row)
 {
 	return TLINE(row)[col];
+}
+
+static int
+linkcell(const Glyph *glyph)
+{
+	Rune u = glyph->u;
+
+	if (glyph->mode & (ATTR_INVISIBLE | ATTR_IMAGE))
+		return 0;
+	if (glyph->mode & ATTR_WDUMMY)
+		return 1;
+	return u > ' ' && !ISCONTROL(u) && !iswspace(u) &&
+	       !(u < 128 && strchr("<>\"`|", u)) && u != 0x2502 && u != 0x2503;
+}
+
+enum LinkType
+tgetlink(int col, int row, char *target)
+{
+	int position = row * term.col + col;
+	int first = position, last = position;
+	int cells = term.col * term.row;
+	const Glyph *glyph = &TLINE(row)[col];
+	char *out = target, *end = target + LINK_SIZE;
+	size_t clicked = 0;
+	uint32_t id = glyph->link;
+	size_t slot = id % LEN(hyperlinks);
+	enum LinkType type;
+
+	if (glyph->mode & (ATTR_INVISIBLE | ATTR_IMAGE))
+		return NO_LINK;
+	if (id) {
+		if (id != hyperlinks[slot].id)
+			return NO_LINK;
+		strcpy(target, hyperlinks[slot].uri);
+		type = linkuri(target);
+	} else {
+		if (!linkcell(glyph))
+			return NO_LINK;
+		while (first > 0 && position - first < LINK_SIZE) {
+			glyph = &TLINE((first - 1) / term.col)[(first - 1) % term.col];
+			if ((first % term.col == 0 && !(glyph->mode & ATTR_WRAP)) || !linkcell(glyph))
+				break;
+			first--;
+		}
+		while (last + 1 < cells && last - first < LINK_SIZE) {
+			if (last % term.col == term.col - 1 &&
+			    !(TLINE(last / term.col)[term.col - 1].mode & ATTR_WRAP))
+				break;
+			glyph = &TLINE((last + 1) / term.col)[(last + 1) % term.col];
+			if (!linkcell(glyph))
+				break;
+			last++;
+		}
+		if (last - first >= LINK_SIZE ||
+		    (last + 1 == cells && (TLINE(term.row - 1)[term.col - 1].mode & ATTR_WRAP)))
+			return NO_LINK;
+		for (int i = first; i <= last; i++) {
+			glyph = &TLINE(i / term.col)[i % term.col];
+			if (i == position && !(glyph->mode & ATTR_WDUMMY))
+				clicked = out - target;
+			if (glyph->mode & ATTR_WDUMMY)
+				continue;
+			if (end - out <= UTF_SIZ)
+				return NO_LINK;
+			if (i + 1 == position && (glyph->mode & ATTR_WIDE))
+				clicked = out - target;
+			out += utf8encode(glyph->u, out);
+		}
+		*out = '\0';
+		type = linktext(target, clicked);
+	}
+	if (type == FILE_LINK && linkuri(target) == FILE_LINK && !linkdecode(target))
+		return NO_LINK;
+	return type;
 }

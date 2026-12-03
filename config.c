@@ -42,7 +42,8 @@ const Config configdefaults = {
 	.borderpx = 2, .anysize_halign = 50, .anysize_valign = 50,
 	.cursorstyle = 1, .cursorthickness = 2, .stcursor = 0x2603,
 	.mouseshape = XC_xterm, .mousefg = 7, .mousebg = 0, .defaultattr = 11,
-	.allowwindowops = 1, .doubleclicktimeout = 300, .tripleclicktimeout = 600,
+	.allowwindowops = 1, .quitonctrlw = 1,
+	.doubleclicktimeout = 300, .tripleclicktimeout = 600,
 	.su_timeout = 200, .cwscale = 1, .chscale = 1, .minlatency = 2, .maxlatency = 33,
 };
 
@@ -83,6 +84,7 @@ static const Setting settings[] = {
 	VALUE("mouse", "word-delimiters", WIDE, worddelimiters, 0, 0),
 	STR("mouse", "drop-escape-characters", xdndescchar, 0),
 	BOOL("terminal", "allow-window-ops", allowwindowops),
+	BOOL("terminal", "quit-on-ctrl-w", quitonctrlw),
 	BOOL("terminal", "alternate-screen", startup.allowaltscreen),
 	INT("terminal", "bell-volume", bellvolume, -100, 100),
 	INT("terminal", "tab-width", startup.tabspaces, 1, 32),
@@ -113,6 +115,112 @@ static const char *const sections[] = {
 static char *configpath;
 static struct stat laststat;
 static int laststatus;
+
+enum LinkSection { NOT_LINKS, LINKS, WEB_LINKS, FILE_LINKS, FILE_SUFFIX };
+static const char linkfileprefix[] = "links.file.";
+
+static enum LinkSection
+linksection(const char *section)
+{
+	const char *suffix;
+
+	if (!strcmp(section, "links"))
+		return LINKS;
+	if (!strcmp(section, "links.web"))
+		return WEB_LINKS;
+	if (!strcmp(section, "links.file"))
+		return FILE_LINKS;
+	if (strncmp(section, linkfileprefix, sizeof(linkfileprefix) - 1))
+		return NOT_LINKS;
+	suffix = section + sizeof(linkfileprefix) - 1;
+	if (!*suffix || *suffix == '.' || strlen(suffix) >= sizeof(config.linkfiles[0].suffix) ||
+	    suffix[strlen(suffix) - 1] == '.' || strstr(suffix, "..") ||
+	    suffix[strspn(suffix, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._+-")])
+		return NOT_LINKS;
+	return FILE_SUFFIX;
+}
+
+static int
+setlink(Config *cfg, enum LinkSection kind, const char *section, const char *key,
+        const char *value)
+{
+	LinkActions *actions;
+	LinkFileRule *rule;
+	const char *suffix;
+	int index, gesture;
+
+	if (!strcmp(key, "click"))
+		gesture = LINK_CLICK;
+	else if (!strcmp(key, "alt-click"))
+		gesture = LINK_ALT_CLICK;
+	else
+		return 0;
+	if (strlen(value) >= sizeof(cfg->links.command[0]))
+		return 0;
+
+	switch (kind) {
+	case LINKS: actions = &cfg->links; break;
+	case WEB_LINKS: actions = &cfg->weblinks; break;
+	case FILE_LINKS: actions = &cfg->filelinks; break;
+	case FILE_SUFFIX:
+		suffix = section + sizeof(linkfileprefix) - 1;
+		for (index = 0; index < cfg->linkfilecount; index++)
+			if (!strcasecmp(cfg->linkfiles[index].suffix, suffix))
+				break;
+		if (index == sizeof(cfg->linkfiles) / sizeof(*cfg->linkfiles))
+			return 0;
+		rule = &cfg->linkfiles[index];
+		if (index == cfg->linkfilecount) {
+			strcpy(rule->suffix, suffix);
+			cfg->linkfilecount++;
+		}
+		actions = &rule->actions;
+		break;
+	default: return 0;
+	}
+	strcpy(actions->command[gesture], value);
+	actions->configured |= 1U << gesture;
+	return 1;
+}
+
+const char *
+configlink(enum LinkGesture gesture, int web, const char *target)
+{
+	unsigned int bit = 1U << gesture;
+	const LinkActions *actions = web ? &config.weblinks : &config.filelinks;
+	const char *name;
+	size_t length, best = 0;
+
+	if (!web) {
+		name = strrchr(target, '/');
+		name = name ? name + 1 : target;
+		length = strlen(name);
+		for (int i = 0; i < config.linkfilecount; i++) {
+			const LinkFileRule *rule = &config.linkfiles[i];
+			size_t suffixlen = strlen(rule->suffix);
+
+			if ((rule->actions.configured & bit) && suffixlen > best &&
+			    suffixlen < length && name[length - suffixlen - 1] == '.' &&
+			    !strcasecmp(name + length - suffixlen, rule->suffix)) {
+				actions = &rule->actions;
+				best = suffixlen;
+			}
+		}
+	}
+	return (actions->configured & bit) ? actions->command[gesture] : config.links.command[gesture];
+}
+
+int
+configlinkenabled(enum LinkGesture gesture)
+{
+	if (*config.links.command[gesture] || *config.weblinks.command[gesture] ||
+	    *config.filelinks.command[gesture])
+		return 1;
+	for (int i = 0; i < config.linkfilecount; i++)
+		if (*config.linkfiles[i].actions.command[gesture])
+			return 1;
+	return 0;
+}
 
 static int
 colorindex(const char *key)
@@ -187,7 +295,10 @@ int
 configset(Config *cfg, const char *section, const char *key, const char *value)
 {
 	int index;
+	enum LinkSection kind = linksection(section);
 
+	if (kind)
+		return setlink(cfg, kind, section, key, value);
 	if (!strcmp(section, "theme") && (index = colorindex(key)) >= 0) {
 		if (!*value || strlen(value) >= sizeof(cfg->colors[index]))
 			return 0;
@@ -227,6 +338,7 @@ parse(Config *cfg, char *data)
 {
 	char *line, *end, *key, *value, *next = data;
 	const char *section = NULL;
+	enum LinkSection kind = NOT_LINKS;
 	unsigned number = 0;
 
 	while ((line = next)) {
@@ -244,7 +356,8 @@ parse(Config *cfg, char *data)
 				return number;
 			*end = '\0';
 			key = trim(line + 1);
-			section = NULL;
+			kind = linksection(key);
+			section = kind ? key : NULL;
 			for (size_t i = 0; i < sizeof(sections) / sizeof(*sections); i++)
 				if (!strcmp(key, sections[i]))
 					section = sections[i];
@@ -258,7 +371,7 @@ parse(Config *cfg, char *data)
 		*value++ = '\0';
 		key = trim(line);
 		value = trim(value);
-		if (*value == '"') {
+		if (!kind && *value == '"') {
 			end = value + strlen(value) - 1;
 			if (end == value || *end != '"')
 				return number;

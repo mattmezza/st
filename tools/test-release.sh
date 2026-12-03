@@ -1,5 +1,5 @@
 #!/bin/sh
-# Run with Xvfb, xauth, xrdb, Python 3, ncurses tools, and an installed monospace font.
+# Run with Xvfb, xauth, xrdb, xdotool, Python 3, ncurses tools, and a monospace font.
 set -eu
 script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 

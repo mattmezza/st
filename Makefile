@@ -4,7 +4,7 @@
 
 include config.mk
 
-SRC = st.c x.c config.c rowcolumn_diacritics_helpers.c graphics.c boxdraw.c hb.c
+SRC = st.c x.c config.c links.c rowcolumn_diacritics_helpers.c graphics.c boxdraw.c hb.c
 OBJ = $(SRC:.c=.o)
 
 all: st
@@ -12,8 +12,9 @@ all: st
 .c.o:
 	$(CC) $(STCFLAGS) -c $<
 
-st.o: config.h st.h win.h graphics.h
-x.o: arg.h config.h keymap.h st.h win.h graphics.h hb.h
+st.o: config.h links.h st.h win.h graphics.h
+x.o: arg.h config.h keymap.h links.h st.h win.h graphics.h hb.h
+links.o: links.h
 graphics.o: graphics.h khash.h kvec.h st.h
 boxdraw.o: config.h st.h boxdraw_data.h
 hb.o: st.h

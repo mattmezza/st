@@ -92,6 +92,7 @@ typedef struct {
 	uint32_t fg;      /* foreground  */
 	uint32_t bg;      /* background  */
 	uint32_t decor;   /* decoration (like underline) */
+	uint32_t link;    /* OSC 8 hyperlink ID */
 } Glyph;
 
 typedef Glyph *Line;
@@ -123,6 +124,7 @@ void ttycheckchild(void);
 int ttyfd(void);
 void ttyhangup(void);
 void ttynew(const char *, char *, const char *, char **);
+void ttyopenlink(const char *, const char *, int);
 size_t ttyread(void);
 void ttyresize(int, int);
 void ttywrite(const char *, size_t, int);

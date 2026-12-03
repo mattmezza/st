@@ -21,14 +21,29 @@ typedef struct {
 	double excess_tolerance;
 } StartupConfig;
 
+enum LinkGesture { LINK_CLICK, LINK_ALT_CLICK, LINK_GESTURES };
+
+typedef struct {
+	char command[LINK_GESTURES][1024];
+	unsigned int configured;
+} LinkActions;
+
+typedef struct {
+	char suffix[32];
+	LinkActions actions;
+} LinkFileRule;
+
 typedef struct {
 	StartupConfig startup;
+	LinkActions links, weblinks, filelinks;
+	LinkFileRule linkfiles[32];
+	int linkfilecount;
 	char font[1024], colors[PALETTE_SIZE][64], xdndescchar[128];
 	wchar_t worddelimiters[128];
 	int borderpx, anysize_halign, anysize_valign;
 	int cursorstyle, cursorthickness, stcursor, blinktimeout, bellvolume;
 	int mouseshape, mousefg, mousebg, defaultattr;
-	int allowwindowops, doubleclicktimeout, tripleclicktimeout, su_timeout;
+	int allowwindowops, quitonctrlw, doubleclicktimeout, tripleclicktimeout, su_timeout;
 	double cwscale, chscale, minlatency, maxlatency;
 } Config;
 
@@ -41,5 +56,7 @@ void configinit(void);
 int configchanged(void);
 int configread(Config *);
 void configerror(const char *);
+const char *configlink(enum LinkGesture, int, const char *);
+int configlinkenabled(enum LinkGesture);
 
 #endif

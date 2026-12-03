@@ -162,6 +162,13 @@ Copy the selected text to the clipboard selection.
 .TP
 .B Ctrl-Shift-v
 Paste from the clipboard selection.
+.TP
+.B Ctrl-w
+Close the st window. Set
+.B quit-on-ctrl-w=false
+in
+.B [terminal]
+to send Ctrl-w to the application.
 .SH CUSTOMIZATION
 .B st
 reads
@@ -178,6 +185,24 @@ The initial grid, shell, terminal type, alternate-screen policy, tab stops,
 box-drawing switches, and image cache settings are read when a window starts.
 Send SIGUSR1 to refresh Xresources after running
 .BR xrdb (1).
+.PP
+The
+.B [links]
+section configures
+.B click
+and
+.B alt-click
+actions for HTTP(S) links and local files.
+.BR [links.web] ,
+.BR [links.file] ,
+and sections such as
+.B [links.file.txt]
+override each gesture independently.
+The command runs asynchronously in /bin/sh with the target as its first
+positional argument. Use "$1" to keep the target together as one argument.
+An empty action disables its gesture. Configured link clicks also work while
+an application has enabled mouse reporting. Hold Shift to select text directly
+in st while mouse reporting is active.
 .SH AUTHORS
 See the LICENSE file for the authors.
 .SH LICENSE

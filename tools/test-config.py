@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Exercise configuration and terminal replies on an isolated X11 display."""
 
+import ctypes
 import os
 import re
 import select
@@ -16,7 +17,7 @@ from pathlib import Path
 
 
 @contextmanager
-def terminal(binary, env, *args, stderr=None):
+def terminal(binary, env, *args, stderr=None, cwd=None):
     # Bridge a socket to the shell's PTY. Connecting also signals that termios is ready.
     with tempfile.TemporaryDirectory() as tmp, socket.socket(socket.AF_UNIX) as listener:
         address = str(Path(tmp) / "terminal")
@@ -27,6 +28,7 @@ def terminal(binary, env, *args, stderr=None):
             [binary, *args, "-e", sys.executable, str(Path(__file__).resolve()), "--bridge", address],
             env=env,
             stderr=stderr,
+            cwd=cwd,
         )
         try:
             conn, _ = listener.accept()
@@ -100,6 +102,188 @@ def wait_until(test):
 
 def write_resources(values):
     subprocess.run(["xrdb", "-nocpp", "-load"], input=values.encode(), check=True)
+
+
+def terminal_window(proc):
+    return subprocess.check_output(
+        ["xdotool", "search", "--sync", "--onlyvisible", "--pid", str(proc.pid)],
+        text=True, timeout=5,
+    ).strip()
+
+
+def key_window(proc, key):
+    subprocess.run(["xdotool", "windowfocus", "--sync", terminal_window(proc), "key", key], check=True)
+
+
+def run_clipboard(binary, env):
+    x11 = ctypes.CDLL("libX11.so.6")
+    display, xid, integer = ctypes.c_void_p, ctypes.c_ulong, ctypes.c_int
+    for name, result, args in (
+        ("XOpenDisplay", display, [ctypes.c_char_p]),
+        ("XDefaultRootWindow", xid, [display]),
+        ("XCreateSimpleWindow", xid, [display, xid, integer, integer, ctypes.c_uint,
+                                      ctypes.c_uint, ctypes.c_uint, xid, xid]),
+        ("XInternAtom", xid, [display, ctypes.c_char_p, integer]),
+        ("XConvertSelection", integer, [display, xid, xid, xid, xid, xid]),
+        ("XDestroyWindow", integer, [display, xid]),
+        ("XSync", integer, [display, integer]),
+        ("XCloseDisplay", integer, [display]),
+    ):
+        function = getattr(x11, name)
+        function.restype, function.argtypes = result, args
+
+    with terminal(binary, env) as (proc, conn):
+        exchange(conn, b"\x1b]52;c;dG11eCBjbGlwYm9hcmQ=\x07\x1b[6n", rb"\x1b\[1;1R")
+        dpy = x11.XOpenDisplay(None)
+        assert dpy
+        root = x11.XDefaultRootWindow(dpy)
+        requestor = x11.XCreateSimpleWindow(dpy, root, 0, 0, 1, 1, 0, 0, 0)
+        clipboard = x11.XInternAtom(dpy, b"CLIPBOARD", 0)
+        targets = x11.XInternAtom(dpy, b"TARGETS", 0)
+        # A clipboard manager can cancel a queued request when ownership changes.
+        proc.send_signal(signal.SIGSTOP)
+        try:
+            os.waitpid(proc.pid, os.WUNTRACED)
+            x11.XConvertSelection(dpy, clipboard, targets, clipboard, requestor, 0)
+            x11.XDestroyWindow(dpy, requestor)
+            x11.XSync(dpy, 0)
+        finally:
+            x11.XCloseDisplay(dpy)
+            proc.send_signal(signal.SIGCONT)
+        key_window(proc, "ctrl+shift+v")
+        exchange(conn, b"", b"tmux clipboard")
+
+
+def run_quit(binary, env, cfg):
+    cfg.write_text("")
+    with terminal(binary, env) as (proc, _):
+        key_window(proc, "ctrl+w")
+        assert proc.wait(timeout=3) == 0
+
+    with terminal(binary, env) as (proc, conn):
+        cfg.write_text("[terminal]\nquit-on-ctrl-w=false\n[theme]\nbackground=#664422\n")
+        wait_until(lambda: color(conn) == rgb("664422"))
+        key_window(proc, "ctrl+w")
+        exchange(conn, b"", b"\x17")
+
+
+def run_links(binary, env, workspace, cfg):
+    log = workspace / "link-actions"
+    env = dict(env, ST_LINK_LOG=str(log))
+    notes = workspace / "notes.TXT"
+    with_space = workspace / "work notes.txt"
+    archive = workspace / "archive.tar.gz"
+    disabled = workspace / "disabled.pdf"
+    for file in (notes, with_space, archive, disabled):
+        file.touch()
+
+    def action(gesture, name):
+        return f'{gesture}=printf \'%s\\t%s\\n\' {name} "$1" >> "$ST_LINK_LOG"\n'
+
+    settings = (
+        "[window]\npadding=2\n[mouse]\ndouble-click-ms=1\ntriple-click-ms=1\n"
+        "[links]\n" + action("click", "fallback") + action("alt-click", "alternate") +
+        "[links.web]\n" + action("click", "personal") + action("alt-click", "work") +
+        "[links.file]\n" + action("click", "desktop") +
+        "[links.file.txt]\n" + action("click", "editor") +
+        "[links.file.gz]\n" + action("click", "gzip") + action("alt-click", "unpack") +
+        "[links.file.tar.gz]\n" + action("click", "archive") +
+        "[links.file.pdf]\nclick=\n"
+    )
+    cfg.write_text(settings)
+    expected = []
+
+    def actions():
+        return log.read_text().splitlines() if log.exists() else []
+
+    with tempfile.TemporaryFile() as errors, terminal(binary, env, stderr=errors, cwd=workspace) as (proc, conn):
+        wid = terminal_window(proc)
+        height, width = dimensions(conn, 16)
+
+        def point(row, col):
+            return ["mousemove", "--window", wid, str(2 + col * width + width // 2),
+                    str(2 + row * height + height // 2)]
+
+        def click(row, col, modifier=None):
+            keys = ["keydown", modifier] if modifier else []
+            up = ["keyup", modifier] if modifier else []
+            subprocess.run(["xdotool", *point(row, col), *keys, "click", "1", *up], check=True)
+
+        def opened(handler, target):
+            expected.append(f"{handler}\t{target}")
+            wait_until(lambda: len(actions()) >= len(expected))
+            assert actions() == expected, actions()
+
+        def screen(lines):
+            exchange(conn, b"\x1b[2J\x1b[H" + lines + b"\x1b[H\x1b[6n", rb"\x1b\[1;1R")
+
+        url = "https://example.test/a(b)?p=one;two&raw=$HOME"
+        label = b"\x1b]8;id=test;" + url.encode() + b"\x1b\\" + "日本語".encode() + b"\x1b]8;;\x07"
+        screen(b"(" + url.encode() + b").\r\n" + label + b"\r\nnotes.TXT\r\n" +
+               with_space.as_uri().encode() + b"\r\n" + archive.name.encode() + b"\r\n" +
+               disabled.name.encode() + b"\r\nmissing.txt\r\n" +
+               b"file://remote.invalid" + notes.as_posix().encode() + b"\r\n" +
+               b"file:///tmp/invalid%00.txt\r\n" + b"notes.TXT\r\n")
+        click(0, 5)
+        opened("personal", url)
+        click(1, 1, "Alt_L")
+        opened("work", url)
+        click(2, 2)
+        opened("editor", notes)
+        click(3, 6)
+        opened("editor", with_space)
+        click(4, 2)
+        opened("archive", archive)
+        click(4, 2, "Alt_L")
+        opened("unpack", archive)
+        for row in range(5, 9):
+            click(row, 2)
+        subprocess.run(["xdotool", *point(0, 5), "mousedown", "1", *point(0, 20),
+                        *point(0, 5), "mouseup", "1"], check=True)
+        # Clicks on links are local under mouse reporting. Drags and ordinary clicks are reported.
+        conn.sendall(b"\x1b[?1002h\x1b[?1006h")
+        assert dimensions(conn, 16) == (height, width)
+        click(0, 5)
+        opened("personal", url)
+        click(1, 1, "Alt_L")
+        opened("work", url)
+        click(0, 5, "Shift_L")
+        opened("personal", url)
+        click(5, 2)
+        exchange(conn, b"", re.escape(b"\x1b[<0;3;6M\x1b[<0;3;6m"))
+        click(6, 2)
+        exchange(conn, b"", re.escape(b"\x1b[<0;3;7M\x1b[<0;3;7m"))
+        click(3, 6)
+        opened("editor", with_space)
+        subprocess.run(["xdotool", *point(0, 5), "mousedown", "1", *point(0, 20),
+                        "mouseup", "1"], check=True)
+        exchange(conn, b"", re.escape(b"\x1b[<0;6;1M\x1b[<32;21;1M\x1b[<0;21;1m"))
+        conn.sendall(b"\x1b[?1002l\x1b[?1006l")
+
+        wrapped = "https://example.test/" + "abc" * 25
+        screen(wrapped.encode())
+        click(1, 2)
+        opened("personal", wrapped)
+        replacement = settings.replace(action("click", "personal"), action("click", "reloaded"))
+        swap = cfg.with_suffix(".tmp")
+        swap.write_text(replacement + "[links.foo]\nclick=invalid\n")
+        swap.replace(cfg)
+        time.sleep(0.65)
+        click(1, 2)
+        opened("personal", wrapped)
+        swap.write_text(replacement + "[theme]\nbackground=#443322\n")
+        swap.replace(cfg)
+        wait_until(lambda: color(conn) == rgb("443322"))
+        click(1, 2)
+        opened("reloaded", wrapped)
+        # Erasing linked cells must drop the OSC 8 target along with the text.
+        screen(label + b"\x1b[H\x1b[2Kplain text")
+        click(0, 1)
+        time.sleep(0.1)
+        assert actions() == expected
+        assert proc.poll() is None
+        errors.seek(0)
+        assert b"unknown str" not in errors.read()
 
 
 def run(binary, workspace):
@@ -215,7 +399,11 @@ def run(binary, workspace):
         assert color(conn) == rgb("998877")
         assert dimensions(conn, 18) == (18, 64)
 
-    print("st configuration and live reload passed")
+    env["XDG_CONFIG_HOME"] = str(configroot)
+    run_links(binary, env, workspace, target)
+    run_quit(binary, env, target)
+    run_clipboard(binary, env)
+    print("st configuration, live reload, link actions, and clipboard passed")
 
 
 if __name__ == "__main__":

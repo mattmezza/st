@@ -193,6 +193,7 @@ st-mono| simpleterm monocolor,
 # tmux extensions, see TERMINFO EXTENSIONS in tmux(1)
 	Tc,
 	Ms=\E]52;%p1%s;%p2%s\007,
+	Hls=\E]8;%?%p1%l%tid=%p1%s%;;%p2%s\E\\,
 	Se=\E[2 q,
 	Ss=\E[%p1%d q,
     Sync=\EP=%p1%ds\E\\,
