@@ -1,4 +1,5 @@
 /* See LICENSE for license details. */
+#include <ctype.h>
 #include <errno.h>
 #include <math.h>
 #include <limits.h>
@@ -65,7 +66,6 @@ static void clippaste(const Arg *);
 static void numlock(const Arg *);
 static void selpaste(const Arg *);
 static void zoom(const Arg *);
-static void zoomabs(const Arg *);
 static void zoomreset(const Arg *);
 static void ttysend(const Arg *);
 void kscrollup(const Arg *);
@@ -88,6 +88,8 @@ static void toggleimages(const Arg *);
 #define TRUERED(x)		(((x) & 0xff0000) >> 8)
 #define TRUEGREEN(x)		(((x) & 0xff00))
 #define TRUEBLUE(x)		(((x) & 0xff) << 8)
+
+#define DEFAULT_DPI 96.0
 
 typedef XftDraw *Draw;
 typedef XftColor Color;
@@ -158,7 +160,6 @@ typedef struct {
 typedef struct {
 	Font font, bfont, ifont, ibfont;
 	int cw, ch;
-	double size;
 } Fonts;
 
 /* Drawing Context */
@@ -186,13 +187,13 @@ static void cresize(int, int);
 static void xresize(int, int);
 static void xhints(void);
 static int xloadfont(Font *, FcPattern *);
-static int xpreparefonts(Fonts *, const Config *, double);
+static int xpreparefonts(Fonts *, const Config *, double, double);
 static void xfreefonts(Fonts *);
 static void xusefonts(Fonts *);
-static int xapplyconfig(const Config *, int);
+static int xapplyconfig(const Config *, double, int);
 static void xpointer(int);
-static void xrdbload(Config *);
-static int xreload(void);
+static double xrdbload(Config *);
+static int xreload(int);
 static void xsetenv(void);
 static void xseturgency(int);
 static int evcol(XEvent *);
@@ -246,10 +247,6 @@ static void (*handler[LASTEvent])(XEvent *) = {
  */
 /*	[SelectionClear] = selclear_, */
 	[SelectionNotify] = selnotify,
-/*
- * PropertyNotify is only turned on when there is some INCR transfer happening
- * for the selection retrieval.
- */
 	[PropertyNotify] = propnotify,
 	[SelectionRequest] = selrequest,
 };
@@ -281,8 +278,9 @@ static Fontcache *frc = NULL;
 static int frclen = 0;
 static int frccap = 0;
 static volatile sig_atomic_t reloadrequested;
-static double usedfontsize = 0;
-static double defaultfontsize = 0;
+static int resourceschanged;
+static double sessiondpi;
+static double fontzoom; /* offset in pixels at 96 DPI */
 
 static char *opt_class = NULL;
 static char **opt_cmd  = NULL;
@@ -347,37 +345,34 @@ numlock(const Arg *dummy)
 	win.mode ^= MODE_NUMLOCK;
 }
 
-void
-zoom(const Arg *arg)
-{
-	Arg larg;
-
-	larg.f = usedfontsize + arg->f;
-	zoomabs(&larg);
-}
-
-void
-zoomabs(const Arg *arg)
+static int
+xsetfontsize(double dpi, double offset)
 {
 	Fonts fonts = {0};
 
-	if (arg->f < 1 || !xpreparefonts(&fonts, &config, arg->f))
-		return;
+	if (dpi == sessiondpi && offset == fontzoom)
+		return 0;
+	if (!xpreparefonts(&fonts, &config, dpi, offset))
+		return 0;
+	sessiondpi = dpi;
+	fontzoom = offset;
 	xusefonts(&fonts);
 	cresize(0, 0);
 	redraw();
 	xhints();
+	return 1;
+}
+
+void
+zoom(const Arg *arg)
+{
+	xsetfontsize(sessiondpi, fontzoom + arg->f);
 }
 
 void
 zoomreset(const Arg *arg)
 {
-	Arg larg;
-
-	if (defaultfontsize > 0) {
-		larg.f = defaultfontsize;
-		zoomabs(&larg);
-	}
+	xsetfontsize(sessiondpi, 0);
 }
 
 void
@@ -689,15 +684,13 @@ bpress(XEvent *e)
 void
 propnotify(XEvent *e)
 {
-	XPropertyEvent *xpev;
-	Atom clipboard = XInternAtom(xw.dpy, "CLIPBOARD", 0);
+	XPropertyEvent *xpev = &e->xproperty;
 
-	xpev = &e->xproperty;
-	if (xpev->state == PropertyNewValue &&
-			(xpev->atom == XA_PRIMARY ||
-			 xpev->atom == clipboard)) {
+	if (xpev->window == RootWindow(xw.dpy, 0) && xpev->atom == XA_RESOURCE_MANAGER)
+		resourceschanged = 1;
+	if (xpev->window == xw.win && xpev->state == PropertyNewValue &&
+	    (xpev->atom == XA_PRIMARY || xpev->atom == XInternAtom(xw.dpy, "CLIPBOARD", 0)))
 		selnotify(e);
-	}
 }
 
 void
@@ -1274,6 +1267,7 @@ xloadfont(Font *f, FcPattern *pattern)
 	FcPattern *match;
 	FcResult result;
 	XGlyphInfo extents;
+	double size;
 	int wantattr, haveattr;
 
 	/*
@@ -1287,6 +1281,12 @@ xloadfont(Font *f, FcPattern *pattern)
 
 	FcConfigSubstitute(NULL, configured, FcMatchPattern);
 	XftDefaultSubstitute(xw.dpy, xw.scr, configured);
+	/* Point sizes have now been converted to device pixels. */
+	if (FcPatternGetDouble(configured, FC_PIXEL_SIZE, 0, &size) != FcResultMatch ||
+	    !BETWEEN(size, 1, 512)) {
+		FcPatternDestroy(configured);
+		return 1;
+	}
 
 	match = FcFontMatch(NULL, configured, &result);
 	if (!match) {
@@ -1341,12 +1341,13 @@ xloadfont(Font *f, FcPattern *pattern)
 }
 
 static int
-xpreparefonts(Fonts *fonts, const Config *cfg, double zoomsize)
+xpreparefonts(Fonts *fonts, const Config *cfg, double dpi, double offset)
 {
 	const char *fontstr = opt_font ? opt_font : cfg->font;
+	const char *sizefield;
 	FcPattern *pattern;
-	double size;
-	int success = 0;
+	double size, fontdpi;
+	int pixels, success = 0;
 
 	if (fontstr[0] == '-')
 		pattern = XftXlfdParse(fontstr, False, False);
@@ -1355,29 +1356,33 @@ xpreparefonts(Fonts *fonts, const Config *cfg, double zoomsize)
 	if (!pattern)
 		return 0;
 
-	if (zoomsize > 0) {
-		FcPatternDel(pattern, FC_PIXEL_SIZE);
-		FcPatternDel(pattern, FC_SIZE);
-		FcPatternAddDouble(pattern, FC_PIXEL_SIZE, zoomsize);
-	} else if (FcPatternGetDouble(pattern, FC_PIXEL_SIZE, 0, &size) != FcResultMatch &&
-	           FcPatternGetDouble(pattern, FC_SIZE, 0, &size) != FcResultMatch) {
-		FcPatternAddDouble(pattern, FC_PIXEL_SIZE, 12);
-	}
+	if (FcPatternGetDouble(pattern, FC_DPI, 0, &fontdpi) == FcResultMatch)
+		dpi = fontdpi;
+	else
+		FcPatternAddDouble(pattern, FC_DPI, dpi);
+	if (!isfinite(dpi) || dpi <= 0)
+		goto done;
 
-	/* Bound the requested size before asking FreeType to open the face. */
-	if (FcPatternGetDouble(pattern, FC_PIXEL_SIZE, 0, &size) != FcResultMatch &&
-	    FcPatternGetDouble(pattern, FC_SIZE, 0, &size) != FcResultMatch)
+	pixels = FcPatternGetDouble(pattern, FC_PIXEL_SIZE, 0, &size) == FcResultMatch;
+	if (!pixels && FcPatternGetDouble(pattern, FC_SIZE, 0, &size) != FcResultMatch) {
+		pixels = 1;
+		size = 12;
+	}
+	if (!BETWEEN(size, 1, 256))
 		goto done;
-	if (!isfinite(size) || !BETWEEN(size, 1, 256))
+	/* Treat configured pixel sizes and zoom steps as pixels at 96 DPI. */
+	size += pixels ? offset : offset * 72.0 / DEFAULT_DPI;
+	if (!BETWEEN(size, 1, 256))
 		goto done;
+	sizefield = pixels ? FC_PIXEL_SIZE : FC_SIZE;
+	FcPatternDel(pattern, sizefield);
+	FcPatternAddDouble(pattern, sizefield, pixels ? size * (dpi / DEFAULT_DPI) : size);
 
 	if (xloadfont(&fonts->font, pattern))
 		goto done;
 	if (FcPatternGetDouble(fonts->font.match->pattern, FC_PIXEL_SIZE, 0, &size) != FcResultMatch ||
 	    !isfinite(size) || !BETWEEN(size, 1, 512))
 		goto done;
-	fonts->size = zoomsize > 0 ? zoomsize : size;
-
 	fonts->cw = MAX(1, (int)ceil(fonts->font.width * cfg->cwscale));
 	fonts->ch = MAX(1, (int)ceil(fonts->font.height * cfg->chscale));
 	if (fonts->cw > 1024 || fonts->ch > 1024)
@@ -1435,7 +1440,6 @@ xusefonts(Fonts *fonts)
 	dc.fonts = *fonts;
 	win.cw = fonts->cw;
 	win.ch = fonts->ch;
-	usedfontsize = fonts->size;
 }
 
 int
@@ -1497,6 +1501,7 @@ xinit(void)
 {
 	XGCValues gcvalues;
 	Config base, candidate;
+	double dpi;
 	unsigned int cols, rows;
 	int maxw, maxh;
 	Window parent, root;
@@ -1514,11 +1519,12 @@ xinit(void)
 
 	configinit();
 	configchanged();
+	XSelectInput(xw.dpy, RootWindow(xw.dpy, 0), PropertyChangeMask);
 	base = configdefaults;
-	xrdbload(&base);
+	dpi = xrdbload(&base);
 	candidate = base;
-	if ((!configread(&candidate) || !xapplyconfig(&candidate, 1)) &&
-	    !xapplyconfig(&base, 1) && !xapplyconfig(&configdefaults, 1))
+	if ((!configread(&candidate) || !xapplyconfig(&candidate, dpi, 1)) &&
+	    !xapplyconfig(&base, dpi, 1) && !xapplyconfig(&configdefaults, dpi, 1))
 		die("could not load default font or palette\n");
 
 	if (opt_noalt)
@@ -2808,7 +2814,7 @@ run(void)
 	int xfd = XConnectionNumber(xw.dpy), ptyfd, xev, drawing;
 	struct timespec seltv, now, lastblink, trigger, before, lastcheck;
 	double timeout, wait, elapsed;
-	int changed, manual;
+	int changed, manual, resources, settings;
 	enum { CONFIG_CHECK_MS = 500 };
 
 	/* Waiting for window mapping */
@@ -2824,7 +2830,8 @@ run(void)
 		if (ev.type == ConfigureNotify) {
 			w = ev.xconfigure.width;
 			h = ev.xconfigure.height;
-		}
+		} else if (ev.type == PropertyNotify)
+			propnotify(&ev);
 	} while (ev.type != MapNotify);
 
 	ttynew(opt_line, config.startup.shell, opt_io, opt_cmd);
@@ -2852,7 +2859,7 @@ run(void)
 		/* Check the file even when the terminal is idle. Keep redraw deadlines separate. */
 		clock_gettime(CLOCK_MONOTONIC, &before);
 		wait = MAX(0, CONFIG_CHECK_MS - TIMEDIFF(before, lastcheck));
-		if (reloadrequested)
+		if (reloadrequested || resourceschanged)
 			wait = 0;
 		if (timeout >= 0)
 			wait = MIN(wait, timeout);
@@ -2867,11 +2874,14 @@ run(void)
 		clock_gettime(CLOCK_MONOTONIC, &now);
 		changed = 0;
 		manual = reloadrequested;
-		if (manual || TIMEDIFF(now, lastcheck) >= CONFIG_CHECK_MS) {
+		resources = resourceschanged;
+		if (manual || resources || TIMEDIFF(now, lastcheck) >= CONFIG_CHECK_MS) {
 			reloadrequested = 0;
+			resourceschanged = 0;
 			lastcheck = now;
-			if (configchanged() || manual)
-				changed = xreload();
+			settings = configchanged() || manual;
+			if (settings || resources)
+				changed = xreload(settings);
 		}
 
 		int ttyin = ptyfd >= 0 && (FD_ISSET(ptyfd, &rfd) || ttyread_pending());
@@ -2969,7 +2979,7 @@ xresource(XrmDatabase db, const char *prefix, const char *key)
 	return NULL;
 }
 
-static void
+static double
 xrdbload(Config *cfg)
 {
 	static const struct {
@@ -2994,24 +3004,43 @@ xrdbload(Config *cfg)
 	unsigned long size, rest;
 	unsigned char *value = NULL;
 	const char *setting;
+	char *end;
 	char key[16];
+	int mm = DisplayHeightMM(xw.dpy, xw.scr);
+	double dpi = mm > 0 ? 25.4 * DisplayHeight(xw.dpy, xw.scr) / mm : DEFAULT_DPI;
+	double requested;
+
+	if (!BETWEEN(dpi, 24, 768))
+		dpi = DEFAULT_DPI;
 
 	/* Read the live root property. XResourceManagerString is a connection snapshot. */
 	if (XGetWindowProperty(xw.dpy, RootWindow(xw.dpy, 0), XA_RESOURCE_MANAGER,
 	                       0, 65536, False, XA_STRING, &type, &format,
 	                       &size, &rest, &value) != Success)
-		return;
+		return dpi;
 	if (type != XA_STRING || format != 8 || rest || !value) {
 		if (value)
 			XFree(value);
-		return;
+		return dpi;
 	}
 
 	XrmInitialize();
 	db = XrmGetStringDatabase((const char *)value);
 	XFree(value);
 	if (!db)
-		return;
+		return dpi;
+
+	if ((setting = xresource(db, "Xft", "dpi"))) {
+		requested = strtod(setting, &end);
+		while (isspace((unsigned char)*end))
+			end++;
+		if (!*end && BETWEEN(requested, 24, 768))
+			dpi = requested;
+	}
+	if (!cfg) {
+		XrmDestroyDatabase(db);
+		return dpi;
+	}
 
 	/* Start with mwm's normal window colors, as the other desktop apps do. */
 	if ((setting = xresource(db, "mwm", "normfg")))
@@ -3036,6 +3065,7 @@ xrdbload(Config *cfg)
 		configset(cfg, "theme", "reverse-cursor", cfg->colors[defaultbg]);
 
 	XrmDestroyDatabase(db);
+	return dpi;
 }
 
 static void
@@ -3057,11 +3087,11 @@ xpointer(int newshape)
 }
 
 static int
-xapplyconfig(const Config *next, int initial)
+xapplyconfig(const Config *next, double dpi, int initial)
 {
 	Fonts fonts = {0};
 	int fontchanged = initial || (!opt_font && strcmp(next->font, config.font));
-	int newfonts = fontchanged || next->cwscale != config.cwscale ||
+	int newfonts = fontchanged || dpi != sessiondpi || next->cwscale != config.cwscale ||
 	               next->chscale != config.chscale;
 	int layout = newfonts || next->borderpx != config.borderpx ||
 	             next->anysize_halign != config.anysize_halign ||
@@ -3069,9 +3099,9 @@ xapplyconfig(const Config *next, int initial)
 	int newshape = next->mouseshape != config.mouseshape;
 	int newcursor = initial || next->cursorstyle != config.cursorstyle;
 	int newblink = next->blinktimeout != config.blinktimeout;
-	double size = fontchanged || usedfontsize == defaultfontsize ? 0 : usedfontsize;
+	double offset = fontchanged ? 0 : fontzoom;
 
-	if (newfonts && !xpreparefonts(&fonts, next, size)) {
+	if (newfonts && !xpreparefonts(&fonts, next, dpi, offset)) {
 		fprintf(stderr, "st: could not load font '%s'\n", opt_font ? opt_font : next->font);
 		return 0;
 	}
@@ -3082,9 +3112,9 @@ xapplyconfig(const Config *next, int initial)
 
 	config = *next;
 	if (newfonts) {
+		sessiondpi = dpi;
+		fontzoom = offset;
 		xusefonts(&fonts);
-		if (fontchanged)
-			defaultfontsize = usedfontsize;
 	}
 	if (newcursor)
 		xsetcursor(config.cursorstyle);
@@ -3105,19 +3135,18 @@ xapplyconfig(const Config *next, int initial)
 }
 
 static int
-xreload(void)
+xreload(int settings)
 {
 	Config next = configdefaults;
+	double dpi = xrdbload(settings ? &next : NULL);
 
-	xrdbload(&next);
-	if (!configread(&next))
-		return 0;
+	if (!settings || !configread(&next))
+		return xsetfontsize(dpi, fontzoom);
 	next.startup = config.startup;
-	if (!xapplyconfig(&next, 0)) {
-		configerror("keeping the previous settings");
-		return 0;
-	}
-	return 1;
+	if (xapplyconfig(&next, dpi, 0))
+		return 1;
+	configerror("keeping the previous settings");
+	return xsetfontsize(dpi, fontzoom);
 }
 
 static void

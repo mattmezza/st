@@ -115,6 +115,57 @@ def key_window(proc, key):
     subprocess.run(["xdotool", "windowfocus", "--sync", terminal_window(proc), "key", key], check=True)
 
 
+def run_dpi(binary, env, cfg):
+    cfg.write_text("")
+    write_resources("Xft.dpi: 96\n")
+    with terminal(binary, env) as (proc, conn):
+        normal = dimensions(conn, 16)
+        conn.sendall(b"\x1b]11;#123456\x07")
+        assert color(conn) == rgb("123456")
+
+        write_resources("Xft.dpi: 144.5\n")
+        wait_until(lambda: dimensions(conn, 16)[0] > normal[0])
+        scaled = dimensions(conn, 16)
+        assert scaled[1] > normal[1]
+        assert color(conn) == rgb("123456")
+        with terminal(binary, env) as (_, fresh):
+            assert dimensions(fresh, 16) == scaled
+
+        key_window(proc, "alt+equal")
+        wait_until(lambda: dimensions(conn, 16)[0] > scaled[0])
+        write_resources("Xft.dpi: 384\n")
+        with terminal(binary, env) as (_, fresh):
+            high_dpi = dimensions(fresh, 16)
+        assert high_dpi[0] >= 3 * normal[0] and high_dpi[1] >= 3 * normal[1]
+        wait_until(lambda: dimensions(conn, 16)[0] > high_dpi[0])
+        key_window(proc, "alt+0")
+        wait_until(lambda: dimensions(conn, 16) == high_dpi)
+
+        write_resources("Xft.dpi: 96\n")
+        wait_until(lambda: dimensions(conn, 16) == normal)
+        write_resources("")
+        with terminal(binary, env) as (_, fresh):
+            screen_dpi = dimensions(fresh, 16)
+        wait_until(lambda: dimensions(conn, 16) == screen_dpi)
+        for invalid in ("nan", "192dpi", "-192", "1e9"):
+            write_resources(f"Xft.dpi: {invalid}\n")
+            with terminal(binary, env) as (_, fresh):
+                assert dimensions(fresh, 16) == screen_dpi
+
+    write_resources("Xft.dpi: 144\nst.font: monospace:pixelsize=16\n")
+    with terminal(binary, env) as (_, conn):
+        resource_font = dimensions(conn, 16)
+    cfg.write_text("[theme]\nfont=monospace:size=12\n")
+    with terminal(binary, env) as (_, points):
+        assert dimensions(points, 16) == resource_font
+        with terminal(binary, env, "-f", "monospace:pixelsize=24:dpi=96") as (_, fixed):
+            assert dimensions(fixed, 16) == resource_font
+            write_resources("Xft.dpi: 192\n")
+            wait_until(lambda: dimensions(points, 16)[0] > resource_font[0])
+            assert dimensions(fixed, 16) == resource_font
+    write_resources("")
+
+
 def run_clipboard(binary, env):
     x11 = ctypes.CDLL("libX11.so.6")
     display, xid, integer = ctypes.c_void_p, ctypes.c_ulong, ctypes.c_int
@@ -400,10 +451,11 @@ def run(binary, workspace):
         assert dimensions(conn, 18) == (18, 64)
 
     env["XDG_CONFIG_HOME"] = str(configroot)
+    run_dpi(binary, env, target)
     run_links(binary, env, workspace, target)
     run_quit(binary, env, target)
     run_clipboard(binary, env)
-    print("st configuration, live reload, link actions, and clipboard passed")
+    print("st configuration, live reload, DPI, link actions, and clipboard passed")
 
 
 if __name__ == "__main__":
