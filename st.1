@@ -186,6 +186,20 @@ box-drawing switches, and image cache settings are read when a window starts.
 Send SIGUSR1 to refresh Xresources after running
 .BR xrdb (1).
 .PP
+Font sizes follow the session's
+.B Xft.dpi
+resource. Running windows pick up changes to it automatically.
+When the resource is unset or invalid, st uses the X screen's reported DPI,
+falling back to 96 DPI when the screen dimensions are unusable.
+.B pixelsize
+is measured at 96 DPI and
+.B size
+is measured in points. Append
+.B :dpi=96
+to a pixelsize font to keep its size fixed in device pixels.
+The same rules apply to fonts specified with
+.BR \-f .
+.PP
 The
 .B [links]
 section configures

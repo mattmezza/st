@@ -73,6 +73,13 @@ xrdb -merge ~/.Xresources
 pkill -USR1 -x st
 ```
 
+st scales fonts with the session's `Xft.dpi` and updates open windows when it
+changes. If the resource is unset or invalid, st uses the X screen's reported
+DPI, falling back to 96 DPI when the screen dimensions are unusable.
+`pixelsize` is measured at 96 DPI, so `pixelsize=15` requests 22.5 device pixels
+at 144 DPI. `size` is measured in points. Append `:dpi=96` to a `pixelsize`
+font to keep its size fixed in device pixels. These rules also apply to `-f`.
+
 | Action | Default shortcut |
 | --- | --- |
 | Zoom in, zoom out, reset | **Alt+=**, **Alt+-**, **Alt+0** |
@@ -148,8 +155,8 @@ See the [patch inventory](PATCHES.md) for the status of all 16 bundled diffs and
 the inherited graphics changes. See [LICENSE](LICENSE) for credits and terms.
 
 Run `make check` with Python 3, Xvfb, xauth, xrdb, xdotool, and an installed monospace font.
-The checks exercise link gestures, live reload, rollback, option precedence, and Xresources
-fallback in a running terminal. They also cover the capability query that
+The checks exercise link gestures, live reload, DPI scaling, rollback, option precedence,
+and Xresources fallback in a running terminal. They also cover the capability query that
 could crash st when Neovim first opened with `TERM=st-256color`.
 
 Push the release commit and run the following with an authenticated GitHub CLI.
