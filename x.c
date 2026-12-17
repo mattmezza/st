@@ -2567,7 +2567,7 @@ kmap(KeySym k, uint state)
 		if (kp->k != k)
 			continue;
 
-		if (!match(kp->mask, state))
+		if (!match(kp->mask, state & ~LockMask))
 			continue;
 
 		if (IS_SET(MODE_APPKEYPAD) ? kp->appkey < 0 : kp->appkey > 0)
